@@ -108,10 +108,21 @@ static const char *TAG = "link.muse";
 #define RETRY_MAX_US (60LL * 1000 * 1000)
 #define RETRY_AWAKE_MAX_US (15LL * 1000 * 1000)   // screen on: it says it's reconnecting
 // No saved network nearby: look again after this, doubling up to a minute with
-// the screen on and ten asleep.
-#define AWAY_MIN_US (30LL * 1000 * 1000)
+// the screen on and two asleep. (Glint, StickS3 v4: upstream started at 30 s
+// and doubled to ten minutes asleep, which was cheap when the Wi-Fi nap ended
+// the question two minutes in anyway. Now that a sleeping gadget stays
+// reachable, the common case behind "not nearby" is a router rebooting or a
+// brief drop of a network that was just working, and it should be back within
+// a couple of minutes of the router, not up to ten. The other case — in a bag,
+// away from everything — is bounded by the nap itself: ten disconnected
+// minutes in low power and Wi-Fi leaves until a button or USB, so the faster
+// looks cost at most those ten minutes of scans. A network seen but not joined
+// already retried at 5 s doubling to a minute, above; a drop of a working
+// connection reaches this keeper within a second and rejoins the cached
+// access point first, so these waits only run once that has missed.)
+#define AWAY_MIN_US (15LL * 1000 * 1000)
 #define AWAY_AWAKE_MAX_US (60LL * 1000 * 1000)
-#define AWAY_MAX_US (10LL * 60 * 1000 * 1000)
+#define AWAY_MAX_US (2LL * 60 * 1000 * 1000)
 #define AWAY_FRESH_US (10LL * 1000 * 1000)   // a look this recent that found none stands
 #define SCAN_MAX 16
 

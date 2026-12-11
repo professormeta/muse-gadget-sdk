@@ -103,6 +103,7 @@
 #include "muse_voice.h"
 #include "muse_wakeword_glue.h"
 #include "muse_wifi.h"
+#include "muse_wifi_nap.h"
 #if CONFIG_MUSE_VIDEO
 #include "muse_video.h"
 #endif
@@ -305,7 +306,6 @@ static const char *TAG = "muse_input";
 #define NAP_WAIT_MS 10000      /* ... and Wi-Fi napping */
 #define POWER_MS 2000          /* refresh battery */
 #define REST_POWER_MS 10000    /* ... while paused */
-#define WIFI_NAP_MS (2 * 60 * 1000)   /* low power this long: Wi-Fi off until it ends */
 #define DOUBLE_TICKS 35        /* 350 ms: a second aux press within this toggles phone setup */
 
 #define GOODBYE_MS 1500        /* let the goodbye animation play */
@@ -366,7 +366,7 @@ static bool s_cpu_pd;       /* muse_input_power_init() holds the CPU's retention
 static esp_pm_lock_handle_t s_awake;   /* with s_cpu_pd: held whenever !s_cpu_low */
 static bool s_awake_held;
 #endif
-static volatile bool s_nap_now;   /* ">nap": asleep, as if on battery, nap without waiting WIFI_NAP_MS */
+static volatile bool s_nap_now;   /* ">nap": asleep, as if on battery, leave Wi-Fi at once (muse_wifi_nap.h) */
 
 /* A press seen before its post (the Watcher's wheel decides a hold first,
  * muse_wheel.h): its own time, so the hold threshold counts from the press.
@@ -1194,28 +1194,31 @@ static bool update_power(void)
 }
 
 /*
- * Low power for WIFI_NAP_MS: Wi-Fi off, since keeping it associated costs
- * more than the rest of the chip. It rejoins when the screen wakes or USB
- * power arrives; meanwhile nothing reaches the device over the network.
- * Not while a voice note recorded offline waits to go (for a while). Returns
- * true while napping.
+ * Asleep but reachable (muse_wifi_nap.h): a working connection stays up in
+ * max modem sleep, so a remote ask — an app.run, a finder ring — lands
+ * within about a beacon interval and wakes the screen. Wi-Fi only leaves
+ * after MUSE_WIFI_AWAY_NAP_MS in low power with no connection at all (the
+ * keeper's scans and retries buying nothing), or at once for the bench's
+ * ">nap"; it rejoins when the screen wakes or USB power arrives. Not while
+ * a voice note recorded offline waits to go (for a while). Returns true
+ * while napping.
  */
 static bool update_wifi_nap(TickType_t now, bool paused)
 {
-    static TickType_t low_since;
+    static muse_wifi_nap_t away;
     static bool napping;
-    if (!s_cpu_low) {
-        low_since = now;
-    }
     if (s_nap_now && (!muse_state_asleep() || !muse_state_on_battery())) {   /* awake, or ">nap"'s 10 min ran out on USB */
         s_nap_now = false;
         muse_state_set_as_if_battery(false);
     }
-    bool nap = paused && !muse_voice_notes_waiting()
-               && (s_nap_now || (s_cpu_low && now - low_since >= pdMS_TO_TICKS(WIFI_NAP_MS)));
+    /* The radio is only asked in low power (once a rest wait, not every
+     * poll); out of it the away clock doesn't run. */
+    bool connected = !(paused && s_cpu_low) || muse_wifi_connected();
+    bool nap = muse_wifi_nap_want(&away, (uint32_t)now, (uint32_t)pdMS_TO_TICKS(MUSE_WIFI_AWAY_NAP_MS),
+                                  paused, s_cpu_low, connected, muse_voice_notes_waiting(), s_nap_now);
     if (nap != napping) {
         napping = nap;
-        ESP_LOGI(TAG, "Wi-Fi %s", nap ? "napping" : "waking");
+        ESP_LOGI(TAG, "Wi-Fi %s", nap ? (s_nap_now ? "napping (bench)" : "napping (no network)") : "waking");
         muse_wifi_nap(nap);
     }
     return napping;
@@ -3193,8 +3196,9 @@ static bool console_command(char *line, bool whole)
  * A line starting with '>' is a setup command, the same "key=value" text as
  * the BLE CMD characteristic, or one of the console's own: "status" prints
  * the device's state, "power" the battery meter (muse_battery.h) and
- * "power.reset" starts it over, "nap" sleeps and leaves Wi-Fi at once (as
- * two minutes asleep on battery would; 'w' rejoins), "pair.confirm" confirms
+ * "power.reset" starts it over, "nap" sleeps and leaves Wi-Fi at once
+ * (asleep on battery it otherwise stays reachable, muse_wifi_nap.h; 'w'
+ * rejoins), "pair.confirm" confirms
  * a pending Muse Link setup as the talk button would (answering
  * "@pair.confirm confirmed" or "none"; "@pair.pending" says one is waiting),
  * "face=" shows a face (see set_face), "wake" prints the wake word state,

@@ -406,12 +406,20 @@ static wifi_ps_type_t power_ps(void)
     muse_wifi_power_t level = s_power_level;
     bool held = s_awake_holds > 0;
     portEXIT_CRITICAL(&s_power_lock);
-    /* Resting, the radio wakes for every tenth beacon (the listen interval
-     * wifi_mgr joins with, about 1 s), not every DTIM; replies can wait that
-     * long. */
-    return held                      ? WIFI_PS_NONE
-           : level == MUSE_WIFI_REST ? WIFI_PS_MAX_MODEM
-           : level == MUSE_WIFI_DOZE ? WIFI_PS_MIN_MODEM
+    /* Resting is min modem sleep too (Glint, StickS3 v4), not max: upstream
+     * rested in WIFI_PS_MAX_MODEM at a listen interval of ten beacons, but
+     * only ever for the two minutes before the Wi-Fi nap left the network, so
+     * no home router was ever asked to buffer for a station waking about
+     * once a second all night — the access-point behaviour most likely to
+     * end in a quiet deauthentication or dropped buffered frames. Now that
+     * a sleeping gadget stays reachable (muse_wifi_nap.h), it sleeps the
+     * way phones do: waking for every DTIM, which every router is built
+     * for, at a few hundred milliseconds of latency. REST still differs
+     * from DOZE where it matters to the battery — the codecs off, the
+     * display paused, the CPU light-sleeping, and the session polling
+     * every 100 ms instead of every 10 (power_save, below). */
+    return held               ? WIFI_PS_NONE
+           : level != MUSE_WIFI_FULL ? WIFI_PS_MIN_MODEM
                                      : s_power_before;
 }
 

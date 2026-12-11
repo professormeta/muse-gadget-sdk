@@ -561,10 +561,12 @@ bool wifi_mgr_connect(const char *ssid, const char *password, wifi_known_auth_t 
     wc.sta.pmf_cfg.capable = true;   // OWE needs it
     wc.sta.pmf_cfg.required = auth == WIFI_KNOWN_AUTH_SAE;
 #if CONFIG_MUSE_ENABLED
-    // Beacons between wakes in max modem sleep (Muse asleep on battery):
-    // about 1 s at the usual 102.4 ms interval, a third of the wakes of the
-    // default 3. Min modem sleep (awake between turns) wakes every DTIM.
-    wc.sta.listen_interval = 10;
+    // The listen interval declared to the access point. Muse sleeps in min
+    // modem sleep now, awake and asleep (muse_link.c: waking every DTIM,
+    // the way phones do), so this only bounds what the access point is told
+    // to buffer for: the ordinary 3 beacons, not the 10 a two-minute max
+    // modem sleep once asked of it.
+    wc.sta.listen_interval = 3;
 #endif
 
     // If we have a cached BSSID for this SSID from a recent scan, target it
