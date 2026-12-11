@@ -266,6 +266,11 @@ bool muse_menu_is_open(void)
     return false;
 }
 
+bool muse_menu_wants_holds(void)
+{
+    return false;
+}
+
 void muse_menu_build(lv_obj_t *parent, int w, int h)
 {
     (void)parent;

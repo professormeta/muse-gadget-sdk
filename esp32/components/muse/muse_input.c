@@ -631,9 +631,63 @@ static void aux_button(bool pressed, bool edge)
 #endif
 }
 
+/*
+ * A menu press being timed, where the page up tells a tap from a hold
+ * (muse_menu_wants_holds: the Networks password picker, and only it).
+ * The tap goes on the release there, the hold the moment it is one, and
+ * the release after a hold is nothing — even though the hold may have
+ * left the picker, which is why a timed press is finished here whatever
+ * page is up by then. Everywhere else a press is the edge it always was.
+ */
+#define MENU_HOLD_US 600000   /* a hold, well short of the power key's */
+typedef struct {
+    bool active;
+    bool held;                /* its hold has gone; its release is nothing */
+    int64_t at_us;
+} menu_press_t;
+static menu_press_t s_menu_aux, s_menu_talk;
+
+static void menu_press_start(menu_press_t *p)
+{
+    p->active = true;
+    p->held = false;
+    p->at_us = esp_timer_get_time();
+}
+
+static void menu_press_poll(menu_press_t *p, muse_menu_key_t hold)
+{
+    if (p->active && !p->held && esp_timer_get_time() - p->at_us >= MENU_HOLD_US) {
+        p->held = true;
+        muse_state_poke();
+        muse_menu_key(hold);
+    }
+}
+
+static void menu_press_end(menu_press_t *p, muse_menu_key_t tap, muse_menu_key_t hold)
+{
+    if (!p->active) {
+        return;
+    }
+    /* Let go just past the hold, before a poll saw it: still a hold. */
+    menu_press_poll(p, hold);
+    p->active = false;
+    if (!p->held) {
+        muse_state_poke();
+        muse_menu_key(tap);
+    }
+}
+
 /* No touch: the aux button opens the menu and steps down it; any press wakes. */
 static void menu_button(bool pressed, bool edge)
 {
+    if (s_menu_aux.active) {
+        if (edge && !pressed) {
+            menu_press_end(&s_menu_aux, MUSE_MENU_DOWN, MUSE_MENU_DOWN_HOLD);
+        } else if (pressed) {
+            menu_press_poll(&s_menu_aux, MUSE_MENU_DOWN_HOLD);
+        }
+        return;
+    }
     if (!edge || !pressed) {
         return;
     }
@@ -641,7 +695,11 @@ static void menu_button(bool pressed, bool edge)
         set_asleep(false, muse_board->aux_button);
     } else if (!s_talk_down && !NOTE_TOGGLED()) {
         muse_state_poke();
-        muse_menu_key(MUSE_MENU_DOWN);
+        if (muse_menu_wants_holds()) {
+            menu_press_start(&s_menu_aux);
+        } else {
+            muse_menu_key(MUSE_MENU_DOWN);
+        }
     }
 }
 
@@ -796,6 +854,7 @@ static void talk_input(unsigned ev)
      * can land just before the next press; keep them ordered. */
     bool released = ev & MUSE_BTN_TALK_RELEASE;
     if ((talk_down || swallow) && released) {
+        menu_press_end(&s_menu_talk, MUSE_MENU_SELECT, MUSE_MENU_SELECT_HOLD);
         if (talk_down) {
             post(MUSE_PTT_UP, false);
         }
@@ -832,7 +891,10 @@ static void talk_input(unsigned ev)
             }
         } else if (muse_menu_is_open()) {
             muse_state_poke();
-            if (!muse_board->keyboard) muse_menu_key(MUSE_MENU_SELECT);
+            if (!muse_board->keyboard) {
+                if (muse_menu_wants_holds()) menu_press_start(&s_menu_talk);
+                else muse_menu_key(MUSE_MENU_SELECT);
+            }
             swallow = true;
         } else if (voice) {
             post(MUSE_PTT_DOWN, false);
@@ -843,6 +905,7 @@ static void talk_input(unsigned ev)
         }
     }
     if ((talk_down || swallow) && released) {
+        menu_press_end(&s_menu_talk, MUSE_MENU_SELECT, MUSE_MENU_SELECT_HOLD);
         if (talk_down) {
             post(MUSE_PTT_UP, false);
         }
@@ -1428,12 +1491,16 @@ static unsigned talk_key_filter(unsigned ev)
         } else if (muse_state_asleep()) {
             set_asleep(false, muse_board->talk_button);
         } else if (muse_menu_is_open()) {
-            if (!muse_board->keyboard) muse_menu_key(MUSE_MENU_SELECT);
+            if (!muse_board->keyboard) {
+                if (muse_menu_wants_holds()) menu_press_start(&s_menu_talk);
+                else muse_menu_key(MUSE_MENU_SELECT);
+            }
         } else if (muse_state_mode(NULL) == MUSE_MODE_IDLE) {
             muse_state_set_caption("Hold the screen to talk");
         }
     }
     if (ev & MUSE_BTN_TALK_RELEASE) {
+        menu_press_end(&s_menu_talk, MUSE_MENU_SELECT, MUSE_MENU_SELECT_HOLD);
         s_talk_released_us = esp_timer_get_time();   /* after this event's press */
     }
     return ev & ~(MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_RELEASE);
@@ -1835,6 +1902,9 @@ static void input_task(void *arg)
             aux_key(aux_down, false, false);
         }
 
+        /* The talk key reports edges only, so its menu hold is timed here
+         * (the aux button is polled with its state, in menu_button). */
+        menu_press_poll(&s_menu_talk, MUSE_MENU_SELECT_HOLD);
         muse_wdt_feed(MUSE_WDT_MUSE_INPUT);   /* the gadget watchdog (muse_wdt.h) */
         if (s_power_off_armed && (int32_t)(xTaskGetTickCount() - s_power_off_at) >= 0) {
             s_power_off_armed = false;

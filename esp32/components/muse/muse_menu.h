@@ -37,11 +37,20 @@ typedef enum {
     MUSE_MENU_LEFT,     /* decrease the selected value */
     MUSE_MENU_RIGHT,    /* increase the selected value */
     MUSE_MENU_BACK,     /* open from the face, otherwise back/cancel */
+    MUSE_MENU_DOWN_HOLD,   /* aux held, where a page asked for holds (below) */
+    MUSE_MENU_SELECT_HOLD, /* talk held, likewise */
 } muse_menu_key_t;
 
 /* Safe from any task. */
 void muse_menu_key(muse_menu_key_t key);
 bool muse_menu_is_open(void);
+/*
+ * True while a page tells a tap from a hold: the Networks password picker,
+ * where a hold changes the character group or finishes. Only there does
+ * the input task time a press and send its tap on the release; every other
+ * page, and the face, keep their press-edge buttons exactly as they were.
+ */
+bool muse_menu_wants_holds(void);
 
 /* LVGL task only. */
 #if !CONFIG_MUSE_UI_FREEINK

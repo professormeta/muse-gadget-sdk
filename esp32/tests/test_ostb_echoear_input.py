@@ -75,6 +75,14 @@ static int64_t s_press_us;   /* when the touch went down (muse_ui.c) */
 static void swipe_down(void) {}   /* the swipe tracker (muse_ui.c) */
 static int64_t esp_timer_get_time(void) { return 1; }
 static void muse_menu_key(int key) { (void)key; }
+/* No password picker up in these scenarios: no press is ever timed. */
+#define MUSE_MENU_SELECT_HOLD 91
+#define MUSE_MENU_DOWN_HOLD 92
+static bool muse_menu_wants_holds(void) { return false; }
+typedef struct { bool active; } menu_press_t;
+static menu_press_t s_menu_talk;
+static void menu_press_start(menu_press_t *p) { p->active = true; }
+static void menu_press_end(menu_press_t *p, int tap, int hold) { (void)tap; (void)hold; p->active = false; }
 static void set_asleep(bool sleep, const char *why) { (void)sleep; (void)why; }
 static void post(int type, bool wake) { (void)wake; if (type==MUSE_PTT_DOWN) down++; else up++; }
 static bool s_touch_talk_down;

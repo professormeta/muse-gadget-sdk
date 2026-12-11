@@ -16,6 +16,7 @@
 
 #include "muse_theme_lvgl.h"
 #include "muse_menu.h"
+#include "muse_menu_wifi.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -87,6 +88,7 @@ typedef enum {
 #endif
     ITEM_PHONE,
     ITEM_WIFI,
+    ITEM_NETWORKS,
 #if CONFIG_MUSE_VIDEO
     ITEM_CAMERA,
 #endif
@@ -120,6 +122,7 @@ static const char *const ITEM_NAMES[ITEM_COUNT] = {
 #endif
     [ITEM_PHONE] = "Phone setup",
     [ITEM_WIFI] = "Wi-Fi",
+    [ITEM_NETWORKS] = "Networks",
 #if CONFIG_MUSE_VIDEO
     [ITEM_CAMERA] = "Phone camera",
 #endif
@@ -153,6 +156,7 @@ static const char *const ITEM_ACTIONS[ITEM_COUNT] = {
 #endif
     [ITEM_PHONE] = "Toggle",
     [ITEM_WIFI] = "Toggle",
+    [ITEM_NETWORKS] = "Open",
 #if CONFIG_MUSE_VIDEO
     [ITEM_CAMERA] = "Open",
 #endif
@@ -189,6 +193,13 @@ typedef enum {
     VIEW_BATTERY,
     VIEW_POWER,
     VIEW_RESET,
+    VIEW_NETWORKS,      /* the saved networks, and adding one (below) */
+    VIEW_NET_SCAN,
+    VIEW_NET_PICKER,    /* the password wheel: the one page that asks for holds */
+    VIEW_NET_DONE,
+    VIEW_NET_JOINING,
+    VIEW_NET_FAILED,
+    VIEW_NET_PAGE,
 } view_t;
 
 static QueueHandle_t s_keys;
@@ -339,6 +350,11 @@ static void value_text(int item, char *buf, size_t n)
         muse_wifi_status(&w);
         strlcpy(buf, WIFI_VALUES[w.state], n);
         break;
+    case ITEM_NETWORKS: {
+        muse_wifi_saved_t saved[MUSE_WIFI_SAVED_MAX];
+        snprintf(buf, n, "%d", muse_wifi_saved(saved, MUSE_WIFI_SAVED_MAX));
+        break;
+    }
 #if CONFIG_MUSE_VIDEO
     case ITEM_CAMERA:
         strlcpy(buf, muse_video_has_client() ? "Ready" : "No phone", n);
@@ -462,10 +478,732 @@ static int item_vis(int i)
     return v;
 }
 
+/* ---- Networks: saved, scan, and a two-button password picker ----
+ *
+ * The settings tile's Wi-Fi page, for a board with no touch to tap it
+ * with. Everything under it is the same machinery the tile uses —
+ * muse_wifi_scan/saved/forget and muse_settings_set_wifi, the keeper
+ * owning NVS — with two differences the buttons force, both about not
+ * losing a working network to a mistyped password:
+ *
+ * Saving is save-first, not a trial. The trial that gives a network back
+ * (wifi_known_trial_begin) belongs to phone setup; a person's own change
+ * ends a trial rather than running one, and the keeper saves the chosen
+ * network first among the eight, leaves the old connection, tries the
+ * chosen one alone for twenty seconds, and only then falls back to the
+ * saved ones. A ninth network would push the oldest out unsaid, and a
+ * wrong password for a saved network would overwrite the right one in
+ * place. So these pages never offer either: eight saved asks for a forget
+ * first, a saved network in a scan is named as saved and changed only by
+ * forgetting it and joining again, and a new network that couldn't be
+ * joined is forgotten again here, which sends the keeper straight back
+ * to the saved ones. What a wrong password costs is the typing, and even
+ * that is kept in RAM for a retry or a fix until the person leaves.
+ *
+ * Why a join failed, the status does not say — a wrong password, an
+ * access point that won't have it, no address given out all read
+ * "Can't join" — and a network behind a sign-in page joins like any
+ * other, with Muse unreachable over it. The pages say what they know.
+ *
+ * A scan is the person's, on the press that asks for it, never a timer's.
+ * Keys poke the screen awake as everywhere in the menu; a scan or a join
+ * in flight pokes it too, for its bounded seconds; a picker left alone
+ * closes with the menu (and is wiped) rather than holding the panel lit.
+ * Hidden networks stay the USB console's: a wheel that can spell a
+ * password could spell a name too, but a name typed blind, with no scan
+ * to check it against, is a worse page than the cable.
+ */
+
+#define NET_APS_MAX 16          /* the keeper's scan list (SCAN_MAX, muse_glue.c) */
+#define NET_ROWS_MAX 8          /* rows built; a window shows as many as fit */
+#define NET_IDLE_S 120.0f       /* typing a password is slower than picking a setting */
+
+_Static_assert(MUSE_PICKER_MAX == MUSE_PASS_MAX, "the picker's buffer is a password's");
+_Static_assert(MUSE_NET_SAVED_MAX == MUSE_WIFI_SAVED_MAX, "eight saved networks");
+_Static_assert(MUSE_NET_SSID_MAX == MUSE_SSID_MAX, "a network name's length");
+_Static_assert((int)MUSE_NET_OFF == (int)MUSE_WIFI_OFF && (int)MUSE_NET_NO_NETWORK == (int)MUSE_WIFI_NO_NETWORK &&
+               (int)MUSE_NET_CONNECTING == (int)MUSE_WIFI_CONNECTING &&
+               (int)MUSE_NET_CONNECTED == (int)MUSE_WIFI_CONNECTED &&
+               (int)MUSE_NET_FAILED == (int)MUSE_WIFI_FAILED &&
+               (int)MUSE_NET_NOT_NEARBY == (int)MUSE_WIFI_NOT_NEARBY,
+               "muse_menu_wifi.h reads muse_wifi.h's states");
+
+typedef enum {
+    NP_OFF,             /* Wi-Fi off: turn it on? */
+    NP_FULL,            /* eight saved: forget one first */
+    NP_SAVED,           /* in the scan, saved already */
+    NP_FORGET,          /* forget this one? */
+    NP_SCANNING,
+    NP_BUSY,            /* the radio was joining something */
+    NP_NONE,            /* a scan that found nothing */
+    NP_JOINED,
+} net_page_t;
+
+static muse_wifi_saved_t s_saved[MUSE_WIFI_SAVED_MAX];
+static int s_saved_n;
+static muse_wifi_ap_t s_aps[NET_APS_MAX];
+static int s_ap_n;
+static uint32_t s_scan_gen;   /* the results from before this scan, so stale ones aren't shown as fresh */
+static int s_net_sel;
+static int s_net_first;
+static int s_net_rows;          /* rows that fit, from muse_menu_build */
+static int s_net_row_h;
+static int s_net_box_h;
+static int s_net_cells;         /* characters of a name a row holds */
+static net_page_t s_net_page;
+static char s_target[MUSE_SSID_MAX + 1];   /* the network being joined, whole */
+static bool s_target_secure;
+static muse_picker_t s_picker;
+static bool s_show_plain;       /* the password, where the person asked to see it */
+static float s_reveal_until;    /* the character just taken shows until then */
+static muse_join_watch_t s_watch;
+static muse_join_t s_join_result;
+static float s_now;             /* the tick's clock, for the pages it refreshes */
+
+static lv_obj_t *s_net_box;
+static lv_obj_t *s_net_row[NET_ROWS_MAX];
+static lv_obj_t *s_net_name[NET_ROWS_MAX];
+static lv_obj_t *s_net_sub[NET_ROWS_MAX];
+static lv_obj_t *s_net_msg;
+static lv_obj_t *s_pick_box;
+static lv_obj_t *s_pick_ssid;
+static lv_obj_t *s_pick_groups;
+static lv_obj_t *s_pick_prev;
+static lv_obj_t *s_pick_char;
+static lv_obj_t *s_pick_next;
+static lv_obj_t *s_pick_mask;
+static lv_obj_t *s_pick_help;
+static const lv_font_t *s_font_big;    /* the character showing */
+static const lv_font_t *s_font_mid;    /* its neighbours, and "space" */
+
+static void show(view_t view);
+
+static bool net_view(view_t v)
+{
+    return v == VIEW_NETWORKS || v == VIEW_NET_SCAN || v == VIEW_NET_DONE ||
+           v == VIEW_NET_FAILED || v == VIEW_NET_PAGE || v == VIEW_NET_JOINING || v == VIEW_NET_PICKER;
+}
+
+static void net_reload_saved(void)
+{
+    s_saved_n = muse_wifi_saved(s_saved, MUSE_WIFI_SAVED_MAX);
+}
+
+static bool net_is_saved(const char *ssid)
+{
+    for (int i = 0; i < s_saved_n; i++) {
+        if (!strcmp(s_saved[i].ssid, ssid)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The password goes, and being shown with it: every way out of typing
+ * that isn't the join or its retry. */
+static void net_wipe(void)
+{
+    muse_picker_wipe(&s_picker);
+    s_show_plain = false;
+}
+
+static void net_show_page(net_page_t page)
+{
+    s_net_page = page;
+    show(VIEW_NET_PAGE);
+}
+
+static void net_open(void)
+{
+    net_wipe();
+    net_reload_saved();
+    s_net_sel = s_net_first = 0;
+    if (!muse_settings_wifi_on()) {
+        net_show_page(NP_OFF);
+        return;
+    }
+    show(VIEW_NETWORKS);
+}
+
+static void net_scan(void)
+{
+    net_reload_saved();
+    muse_wifi_ap_t before[1];
+    muse_wifi_scan_results(before, 1, &s_scan_gen);
+    if (muse_wifi_scan() != ESP_OK) {
+        net_show_page(NP_BUSY);   /* joining something: a scan would take the radio from it */
+        return;
+    }
+    net_show_page(NP_SCANNING);
+}
+
+static int net_count(void)
+{
+    switch (s_view) {
+    case VIEW_NETWORKS:
+        return s_saved_n + 2;               /* the saved ones, Add network, Back */
+    case VIEW_NET_SCAN:
+        return s_ap_n + 2;                  /* what the scan found, Scan again, Back */
+    case VIEW_NET_DONE:
+        return 5;                           /* Join, Delete last, Show/Hide, Keep typing, Cancel */
+    case VIEW_NET_FAILED:
+        return s_target_secure ? 3 : 2;     /* Try again, Fix password, Networks */
+    default:
+        return 0;
+    }
+}
+
+/* One row's words. Names are cut to the row; the network is always the
+ * whole name behind it (muse_menu_wifi.h). */
+static void net_row_text(int i, char *name, size_t nn, char *sub, size_t sn, uint32_t *sub_color)
+{
+    muse_wifi_status_t w;
+    *sub_color = COLOR_DIM;
+    sub[0] = '\0';
+    if (s_view == VIEW_NETWORKS) {
+        if (i < s_saved_n) {
+            muse_net_trunc(name, nn, s_saved[i].ssid, s_net_cells);
+            muse_wifi_status(&w);
+            if (w.state == MUSE_WIFI_CONNECTED && !strcmp(w.ssid, s_saved[i].ssid)) {
+                strlcpy(sub, muse_lang_menu("connected"), sn);
+                *sub_color = COLOR_ACCENT;
+            } else {
+                strlcpy(sub, muse_lang_menu(s_saved[i].hidden ? "saved, hidden" : "saved"), sn);
+            }
+        } else if (i == s_saved_n) {
+            strlcpy(name, muse_lang_menu("Add network"), nn);
+            snprintf(sub, sn, muse_lang_menu("%d of %d saved"), s_saved_n, MUSE_WIFI_SAVED_MAX);
+        } else {
+            strlcpy(name, muse_lang_menu("Back"), nn);
+        }
+    } else if (s_view == VIEW_NET_SCAN) {
+        if (i < s_ap_n) {
+            muse_net_trunc(name, nn, s_aps[i].ssid, s_net_cells);
+            snprintf(sub, sn, "%s, %s",
+                     muse_lang_menu(net_is_saved(s_aps[i].ssid) ? "saved" : s_aps[i].secure ? "locked" : "open"),
+                     muse_lang_menu(muse_net_signal(s_aps[i].rssi)));
+            if (net_is_saved(s_aps[i].ssid)) {
+                *sub_color = COLOR_ACCENT;
+            }
+        } else {
+            strlcpy(name, muse_lang_menu(i == s_ap_n ? "Scan again" : "Back"), nn);
+        }
+    } else if (s_view == VIEW_NET_DONE) {
+        char mask[MUSE_PICKER_MAX + 4];
+        muse_picker_mask(&s_picker, mask, sizeof(mask), s_net_cells, s_show_plain);
+        switch (i) {
+        case 0:
+            strlcpy(name, muse_lang_menu("Join"), nn);
+            if (muse_picker_joinable(&s_picker)) {
+                snprintf(sub, sn, "%s  (%d)", mask, s_picker.len);
+            } else {
+                snprintf(sub, sn, muse_lang_menu("needs %d+ characters (%d so far)"),
+                         MUSE_PICKER_MIN, s_picker.len);
+                *sub_color = COLOR_DANGER;
+            }
+            break;
+        case 1:
+            strlcpy(name, muse_lang_menu("Delete last"), nn);
+            snprintf(sub, sn, "%s  (%d)", mask, s_picker.len);
+            break;
+        case 2:
+            strlcpy(name, muse_lang_menu(s_show_plain ? "Hide password" : "Show password"), nn);
+            break;
+        case 3:
+            strlcpy(name, muse_lang_menu("Keep typing"), nn);
+            break;
+        default:
+            strlcpy(name, muse_lang_menu("Cancel"), nn);
+            *sub_color = COLOR_DANGER;
+            break;
+        }
+    } else {   /* VIEW_NET_FAILED */
+        if (i == 0) {
+            strlcpy(name, muse_lang_menu("Try again"), nn);
+            strlcpy(sub, muse_lang_menu(s_target_secure ? "the same password" : "join it again"), sn);
+        } else if (s_target_secure && i == 1) {
+            strlcpy(name, muse_lang_menu("Fix password"), nn);
+            strlcpy(sub, muse_lang_menu("what you typed is still there"), sn);
+        } else {
+            strlcpy(name, muse_lang_menu("Networks"), nn);
+            strlcpy(sub, muse_lang_menu("your saved ones are untouched"), sn);
+        }
+    }
+    muse_text_to_label(name, nn);   /* a network's name can have curly quotes */
+}
+
+static const char *net_select_action(void)
+{
+    if (s_view == VIEW_NETWORKS) {
+        return s_net_sel < s_saved_n ? "Forget" : s_net_sel == s_saved_n ? "Scan" : "Back";
+    }
+    if (s_view == VIEW_NET_SCAN && s_net_sel < s_ap_n) {
+        return net_is_saved(s_aps[s_net_sel].ssid) ? "Saved" : "Join";
+    }
+    return "Select";
+}
+
+/* What a list says above itself, if anything: a failure owes its reason
+ * before its choices, and the password's page its network. Returns the
+ * height it took. */
+static int net_list_msg(void)
+{
+    char buf[200];
+    if (s_view == VIEW_NET_FAILED) {
+        snprintf(buf, sizeof(buf), muse_lang_menu(s_join_result == MUSE_JOIN_TIMED_OUT
+            ? "No answer from %s in a minute. It is not saved."
+            : "Couldn't join %s. A wrong password is the usual reason. It is not saved."), s_target);
+    } else if (s_view == VIEW_NET_DONE) {
+        muse_net_trunc(buf, sizeof(buf), s_target, s_net_cells + 4);
+    } else {
+        lv_obj_add_flag(s_net_msg, LV_OBJ_FLAG_HIDDEN);
+        return 0;
+    }
+    muse_text_to_label(buf, sizeof(buf));
+    lv_obj_remove_flag(s_net_msg, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos(s_net_msg, 0, 0);
+    set_text(s_net_msg, buf);
+    lv_obj_update_layout(s_net_msg);
+    return lv_obj_get_height(s_net_msg) + 6;
+}
+
+static void net_refresh_list(void)
+{
+    int top = net_list_msg();
+    int rows = (s_net_box_h - top) / s_net_row_h;
+    rows = rows < 1 ? 1 : rows > s_net_rows ? s_net_rows : rows;
+    int n = net_count();
+    if (s_net_sel >= n) {
+        s_net_sel = n - 1;
+    }
+    if (s_net_sel < 0) {
+        s_net_sel = 0;
+    }
+    s_net_first = muse_net_window(s_net_sel, s_net_first, rows, n);
+    for (int r = 0; r < NET_ROWS_MAX; r++) {
+        int i = s_net_first + r;
+        bool shown = r < rows && i < n;
+        lv_obj_set_flag(s_net_row[r], LV_OBJ_FLAG_HIDDEN, !shown);
+        if (!shown) {
+            continue;
+        }
+        lv_obj_set_pos(s_net_row[r], 0, top + r * s_net_row_h);
+        char name[80], sub[96];
+        uint32_t color;
+        net_row_text(i, name, sizeof(name), sub, sizeof(sub), &color);
+        set_text(s_net_name[r], name);
+        set_text(s_net_sub[r], sub);
+        muse_theme_set_style_text_color(s_net_sub[r], lv_color_hex(color), 0);
+        lv_obj_set_style_bg_opa(s_net_row[r], i == s_net_sel ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    }
+    select_hint(net_select_action());
+}
+
+static void net_page_text(char *buf, size_t n)
+{
+    muse_wifi_status_t w;
+    switch (s_net_page) {
+    case NP_OFF:
+        strlcpy(buf, muse_lang_menu("Wi-Fi is off.\n\nTurn it on to see your networks?"), n);
+        break;
+    case NP_FULL:
+        snprintf(buf, n, muse_lang_menu("%d networks saved, and that is all Muse holds.\n\n"
+                                        "Forget one first, then add the new one."), MUSE_WIFI_SAVED_MAX);
+        break;
+    case NP_SAVED:
+        snprintf(buf, n, muse_lang_menu("%s is saved already.\n\nIf its password changed, forget it "
+                                        "first, then join it again. A mistyped password here can "
+                                        "never replace a working one."), s_target);
+        break;
+    case NP_FORGET:
+        muse_wifi_status(&w);
+        snprintf(buf, n, muse_lang_menu("Forget %s?\n\n%s"), s_target,
+                 muse_lang_menu(w.state == MUSE_WIFI_CONNECTED && !strcmp(w.ssid, s_target)
+                                    ? "Muse is on it now. It will leave, and join another saved "
+                                      "network if one is in range."
+                                    : "Muse will not join it again until you add it back."));
+        break;
+    case NP_SCANNING:
+        strlcpy(buf, muse_lang_menu("Scanning...\n\nA few seconds."), n);
+        break;
+    case NP_BUSY:
+        strlcpy(buf, muse_lang_menu("The radio is busy joining a network.\n\nGive it a moment, then scan again."), n);
+        break;
+    case NP_NONE:
+        strlcpy(buf, muse_lang_menu("No networks found.\n\nCloser to the access point, then scan again."), n);
+        break;
+    case NP_JOINED:
+    default:
+        muse_wifi_status(&w);
+        snprintf(buf, n, muse_lang_menu("Joined %s.\n\n%s\n\nSaved. Muse joins it on its own from now on."),
+                 s_target, w.state == MUSE_WIFI_CONNECTED ? w.ip : "");
+        break;
+    }
+    muse_text_to_label(buf, n);
+}
+
+static void net_refresh_picker(void)
+{
+    char buf[160];
+    if (s_picker.reveal_last && s_now >= s_reveal_until) {
+        s_picker.reveal_last = false;   /* its moment is over: stars again */
+    }
+    muse_net_trunc(buf, sizeof(buf), s_target, s_net_cells + 4);
+    muse_text_to_label(buf, sizeof(buf));
+    set_text(s_pick_ssid, buf);
+    char groups[40] = "";
+    for (int g = 0; g < MUSE_PICKER_GROUP_COUNT; g++) {
+        char one[10];
+        snprintf(one, sizeof(one), g == s_picker.group ? "[%s] " : "%s ", MUSE_PICKER_GROUP_NAMES[g]);
+        strlcat(groups, one, sizeof(groups));
+    }
+    set_text(s_pick_groups, groups);
+    char c = muse_picker_char(&s_picker);
+    /* A space has no letter to be huge: its name, at the neighbours' size. */
+    lv_obj_set_style_text_font(s_pick_char, c == ' ' ? s_font_mid : s_font_big, 0);
+    if (c == ' ') {
+        strlcpy(buf, muse_lang_menu("space"), sizeof(buf));
+    } else {
+        buf[0] = c;
+        buf[1] = '\0';
+    }
+    set_text(s_pick_char, buf);
+    for (int side = 0; side < 2; side++) {
+        char near = muse_picker_near(&s_picker, side ? 1 : -1);
+        buf[0] = near == ' ' ? '_' : near;
+        buf[1] = '\0';
+        set_text(side ? s_pick_next : s_pick_prev, buf);
+    }
+    char mask[MUSE_PICKER_MAX + 4];
+    muse_picker_mask(&s_picker, mask, sizeof(mask), s_net_cells, false);
+    snprintf(buf, sizeof(buf), s_picker.len ? "%s  (%d)" : "%s", mask, s_picker.len);
+    set_text(s_pick_mask, s_picker.len ? buf : muse_lang_menu("password"));
+}
+
+/* Saving it is the join (the keeper leaves the old connection and tries
+ * the chosen one alone); this watches that to its end. The password stays
+ * in RAM, unshown, so a failure can be retried or fixed without retyping
+ * it — wiped on joined, on leaving, and with the menu. */
+static void net_join(void)
+{
+    ESP_LOGI(TAG, "networks: joining %s", s_target);   /* the name, never the password */
+    muse_join_watch_start(&s_watch, s_target, (uint32_t)(esp_timer_get_time() / 1000));
+    muse_settings_set_wifi(s_target, s_target_secure ? s_picker.buf : "");
+    show(VIEW_NET_JOINING);
+}
+
+static void net_refresh_joining(void)
+{
+    muse_state_poke();   /* bounded seconds, and the answer should be seen */
+    muse_wifi_status_t w;
+    muse_wifi_status(&w);
+    s_join_result = muse_join_watch_poll(&s_watch, (muse_net_state_t)w.state, w.ssid,
+                                         (uint32_t)(esp_timer_get_time() / 1000));
+    if (s_join_result == MUSE_JOIN_WAITING) {
+        char buf[160];
+        snprintf(buf, sizeof(buf), muse_lang_menu("Joining %s...\n\nUp to twenty seconds. "
+                                                  "Muse leaves the old network to try it."), s_target);
+        muse_text_to_label(buf, sizeof(buf));
+        set_text(s_net_msg, buf);
+        return;
+    }
+    if (s_join_result == MUSE_JOIN_JOINED) {
+        net_wipe();
+        net_show_page(NP_JOINED);
+        return;
+    }
+    /* It couldn't be joined, so it isn't saved: forgetting it here sends
+     * the keeper straight back to the networks that work, and a wrong
+     * password never sits first among them, tried before the right ones. */
+    ESP_LOGI(TAG, "networks: couldn't join %s; not saved", s_target);
+    muse_wifi_forget(s_target);
+    s_net_sel = s_net_first = 0;
+    show(VIEW_NET_FAILED);
+}
+
+static void net_refresh(void)
+{
+    if (s_view == VIEW_NETWORKS) {
+        net_reload_saved();   /* a forget lands in the keeper; the list keeps up */
+        net_refresh_list();
+    } else if (s_view == VIEW_NET_SCAN || s_view == VIEW_NET_DONE || s_view == VIEW_NET_FAILED) {
+        net_refresh_list();
+    } else if (s_view == VIEW_NET_PICKER) {
+        net_refresh_picker();
+    } else if (s_view == VIEW_NET_JOINING) {
+        net_refresh_joining();
+    } else if (s_view == VIEW_NET_PAGE && s_net_page == NP_SCANNING) {
+        muse_state_poke();
+        if (!muse_wifi_scanning()) {
+            uint32_t gen;
+            s_ap_n = muse_wifi_scan_results(s_aps, NET_APS_MAX, &gen);
+            if (gen == s_scan_gen) {
+                net_show_page(NP_BUSY);   /* the radio refused it mid-scan; the last results aren't this scan's */
+                return;
+            }
+            net_reload_saved();
+            s_net_sel = s_net_first = 0;
+            if (s_ap_n) {
+                show(VIEW_NET_SCAN);
+            } else {
+                net_show_page(NP_NONE);
+            }
+        }
+    }
+}
+
+static void net_pick_scan(int i)
+{
+    if (i == s_ap_n) {
+        net_scan();
+        return;
+    }
+    if (i > s_ap_n) {
+        s_net_sel = s_net_first = 0;
+        show(VIEW_NETWORKS);
+        return;
+    }
+    strlcpy(s_target, s_aps[i].ssid, sizeof(s_target));   /* whole, however the row cut it */
+    s_target_secure = s_aps[i].secure;
+    if (net_is_saved(s_target)) {
+        net_show_page(NP_SAVED);
+        return;
+    }
+    if (!muse_net_can_add(s_saved_n, false)) {
+        net_show_page(NP_FULL);
+        return;
+    }
+    net_wipe();
+    muse_picker_init(&s_picker);
+    if (s_target_secure) {
+        show(VIEW_NET_PICKER);
+    } else {
+        net_join();   /* open: nothing to type */
+    }
+}
+
+static void net_activate(void)
+{
+    if (s_view == VIEW_NETWORKS) {
+        if (s_net_sel < s_saved_n) {
+            strlcpy(s_target, s_saved[s_net_sel].ssid, sizeof(s_target));
+            net_show_page(NP_FORGET);
+        } else if (s_net_sel == s_saved_n) {
+            if (s_saved_n >= MUSE_WIFI_SAVED_MAX) {
+                net_show_page(NP_FULL);
+            } else {
+                net_scan();
+            }
+        } else {
+            show(VIEW_LIST);
+        }
+    } else if (s_view == VIEW_NET_SCAN) {
+        net_pick_scan(s_net_sel);
+    } else if (s_view == VIEW_NET_DONE) {
+        switch (s_net_sel) {
+        case 0:
+            if (muse_picker_joinable(&s_picker)) {
+                s_show_plain = false;
+                net_join();
+            } else {
+                show(VIEW_NET_PICKER);   /* too short to be one: back to the wheel */
+            }
+            break;
+        case 1:
+            muse_picker_backspace(&s_picker);   /* stays here, so several can go */
+            net_refresh_list();
+            break;
+        case 2:
+            s_show_plain = !s_show_plain;
+            net_refresh_list();
+            break;
+        case 3:
+            s_show_plain = false;
+            show(VIEW_NET_PICKER);
+            break;
+        default:
+            net_wipe();
+            s_net_sel = s_net_first = 0;
+            show(VIEW_NET_SCAN);
+            break;
+        }
+    } else if (s_view == VIEW_NET_FAILED) {
+        if (s_net_sel == 0) {
+            net_join();
+        } else if (s_target_secure && s_net_sel == 1) {
+            s_show_plain = false;
+            show(VIEW_NET_PICKER);
+        } else {
+            net_wipe();
+            s_net_sel = s_net_first = 0;
+            show(VIEW_NETWORKS);
+        }
+    }
+}
+
+/* A page's two buttons: Select does the thing, Down (or Esc) doesn't —
+ * the power and reset confirmations' shape. */
+static void net_page_key(bool select)
+{
+    switch (s_net_page) {
+    case NP_OFF:
+        if (select) {
+            muse_settings_set_wifi_on(true);
+            s_net_sel = s_net_first = 0;
+            show(VIEW_NETWORKS);
+        } else {
+            show(VIEW_LIST);
+        }
+        break;
+    case NP_FORGET:
+        if (select) {
+            ESP_LOGI(TAG, "networks: forgetting %s", s_target);
+            muse_wifi_forget(s_target);
+        }
+        s_net_sel = s_net_first = 0;
+        show(VIEW_NETWORKS);
+        break;
+    case NP_SCANNING:
+        if (!select) {
+            s_net_sel = s_net_first = 0;
+            show(VIEW_NETWORKS);   /* the scan finishes in the keeper; nobody waits on it */
+        }
+        break;
+    case NP_BUSY:
+    case NP_NONE:
+        if (select) {
+            net_scan();
+        } else {
+            s_net_sel = s_net_first = 0;
+            show(VIEW_NETWORKS);
+        }
+        break;
+    case NP_SAVED:
+        s_net_sel = s_net_first = 0;
+        show(VIEW_NET_SCAN);
+        break;
+    case NP_FULL:
+    case NP_JOINED:
+    default:
+        s_net_sel = s_net_first = 0;
+        show(VIEW_NETWORKS);
+        break;
+    }
+}
+
+static void net_handle(muse_menu_key_t key)
+{
+    if (s_view == VIEW_NET_JOINING) {
+        return;   /* bounded, and leaving would strand a network that may not work */
+    }
+    if (s_view == VIEW_NET_PICKER) {
+        switch (key) {
+        case MUSE_MENU_DOWN:
+            muse_picker_step(&s_picker, 1);
+            break;
+        case MUSE_MENU_UP:
+            muse_picker_step(&s_picker, -1);
+            break;
+        case MUSE_MENU_DOWN_HOLD:
+        case MUSE_MENU_RIGHT:
+            muse_picker_group_step(&s_picker, 1);
+            break;
+        case MUSE_MENU_LEFT:
+            muse_picker_group_step(&s_picker, -1);
+            break;
+        case MUSE_MENU_SELECT:
+            if (muse_picker_add(&s_picker)) {
+                s_reveal_until = s_now + 2.0f;
+            }
+            break;
+        case MUSE_MENU_SELECT_HOLD:
+        case MUSE_MENU_BACK:
+            s_picker.reveal_last = false;
+            s_net_sel = s_net_first = 0;
+            show(VIEW_NET_DONE);   /* join, delete, show, keep typing, cancel */
+            return;
+        }
+        net_refresh_picker();
+        return;
+    }
+    if (s_view == VIEW_NET_PAGE) {
+        if (key == MUSE_MENU_SELECT) {
+            net_page_key(true);
+        } else if (key == MUSE_MENU_DOWN || key == MUSE_MENU_UP || key == MUSE_MENU_BACK ||
+                   key == MUSE_MENU_LEFT) {
+            net_page_key(false);
+        }
+        return;
+    }
+    /* The lists, as the menu's own: Down steps and wraps, Select acts. */
+    if (key == MUSE_MENU_DOWN || key == MUSE_MENU_UP) {
+        s_net_sel = muse_net_step(s_net_sel, net_count(), key == MUSE_MENU_UP ? -1 : 1);
+        net_refresh_list();
+    } else if (key == MUSE_MENU_SELECT) {
+        net_activate();
+    } else if (key == MUSE_MENU_BACK || key == MUSE_MENU_LEFT) {
+        if (s_view == VIEW_NETWORKS) {
+            show(VIEW_LIST);
+        } else if (s_view == VIEW_NET_DONE) {
+            s_show_plain = false;
+            show(VIEW_NET_PICKER);
+        } else {
+            net_wipe();
+            s_net_sel = s_net_first = 0;
+            show(VIEW_NETWORKS);
+        }
+    }
+}
+
+/* A Networks view's title and button hints, from show(). */
+static void net_setup_view(void)
+{
+    char buf[256];
+    bool page = s_view == VIEW_NET_PAGE || s_view == VIEW_NET_JOINING;
+    lv_obj_set_flag(s_net_msg, LV_OBJ_FLAG_HIDDEN, !page && s_view != VIEW_NET_FAILED && s_view != VIEW_NET_DONE);
+    for (int r = 0; r < NET_ROWS_MAX; r++) {
+        lv_obj_set_flag(s_net_row[r], LV_OBJ_FLAG_HIDDEN, page);
+    }
+    if (s_view == VIEW_NET_PICKER) {
+        set_text(s_title, "Password");
+        set_text(s_hint_down, muse_board->keyboard ? "Esc Done" : "Next");
+        select_hint("Add");
+        return;
+    }
+    if (s_view == VIEW_NET_JOINING) {
+        set_text(s_title, "Joining");
+        set_text(s_hint_down, "");
+        select_hint("Wait");
+        lv_obj_set_pos(s_net_msg, 0, 0);
+        return;
+    }
+    if (s_view == VIEW_NET_PAGE) {
+        static const char *const titles[] = { "Networks", "Networks", "Saved", "Forget",
+                                              "Scanning", "Scanning", "Scanning", "Joined" };
+        static const char *const actions[] = { "Turn on", "OK", "Back", "Forget",
+                                               "Wait", "Scan", "Scan", "OK" };
+        set_text(s_title, titles[s_net_page]);
+        set_text(s_hint_down, muse_board->keyboard ? "Esc Back"
+                              : s_net_page == NP_FORGET || s_net_page == NP_OFF ? "Cancel" : "Back");
+        select_hint(actions[s_net_page]);
+        muse_theme_set_style_text_color(s_hint_select,
+                                        lv_color_hex(s_net_page == NP_FORGET ? COLOR_DANGER : COLOR_TEXT), 0);
+        lv_obj_set_pos(s_net_msg, 0, 0);
+        net_page_text(buf, sizeof(buf));
+        set_text(s_net_msg, buf);
+        return;
+    }
+    set_text(s_title, s_view == VIEW_NETWORKS ? "Networks" : s_view == VIEW_NET_SCAN ? "Add network"
+                      : s_view == VIEW_NET_DONE ? "Password" : "Couldn't join");
+    set_text(s_hint_down, s_down_text);
+}
+
 static void refresh(void)
 {
     char buf[256];   /* a page whose labels and names are UTF-8 (status_text) */
-    if (s_view == VIEW_LIST) {
+    if (net_view(s_view)) {
+        net_refresh();
+    } else if (s_view == VIEW_LIST) {
         for (int i = 0; i < ITEM_COUNT; i++) {
             value_text(i, buf, sizeof(buf));
             set_text(s_values[i], buf);
@@ -506,11 +1244,18 @@ static void show(view_t view)
     s_shown_sel = -1;
     s_batt_shown_us = 0;
     lv_obj_set_flag(s_list, LV_OBJ_FLAG_HIDDEN, view != VIEW_LIST);
-    lv_obj_set_flag(s_page_box, LV_OBJ_FLAG_HIDDEN, view == VIEW_LIST);
+    lv_obj_set_flag(s_page_box, LV_OBJ_FLAG_HIDDEN, view == VIEW_LIST || net_view(view));
+    lv_obj_set_flag(s_net_box, LV_OBJ_FLAG_HIDDEN, !net_view(view) || view == VIEW_NET_PICKER);
+    lv_obj_set_flag(s_pick_box, LV_OBJ_FLAG_HIDDEN, view != VIEW_NET_PICKER);
     lv_obj_scroll_to_y(s_page_box, 0, LV_ANIM_OFF);
     bool danger = view == VIEW_POWER || view == VIEW_RESET;
     muse_theme_set_style_text_color(s_hint_select, lv_color_hex(danger ? COLOR_DANGER : COLOR_TEXT), 0);
 
+    if (net_view(view)) {
+        net_setup_view();
+        refresh();
+        return;
+    }
     switch (view) {
     case VIEW_STATUS:
     case VIEW_BATTERY:
@@ -595,6 +1340,9 @@ static void activate(int item, int direction)
     case ITEM_WIFI:
         muse_settings_set_wifi_on(!muse_settings_wifi_on());
         break;
+    case ITEM_NETWORKS:
+        net_open();
+        return;
 #if CONFIG_MUSE_VIDEO
     case ITEM_CAMERA:
         muse_menu_close();
@@ -651,6 +1399,10 @@ static void activate(int item, int direction)
  * reset/power-off, and left/right only adjust actual settings in the list. */
 static void handle(muse_menu_key_t key)
 {
+    if (net_view(s_view)) {
+        net_handle(key);
+        return;
+    }
     switch (s_view) {
     case VIEW_CLOSED:
         if (key == MUSE_MENU_DOWN || key == MUSE_MENU_UP ||
@@ -697,6 +1449,8 @@ static void handle(muse_menu_key_t key)
             }
         }
         break;
+    default:
+        break;   /* the Networks views, handled above */
     }
 }
 
@@ -711,6 +1465,11 @@ void muse_menu_key(muse_menu_key_t key)
 bool muse_menu_is_open(void)
 {
     return s_open;
+}
+
+bool muse_menu_wants_holds(void)
+{
+    return s_open && s_view == VIEW_NET_PICKER;
 }
 
 /* Where on the bottom bar a button's hint goes, from its face icon: -1 left,
@@ -812,6 +1571,97 @@ void muse_menu_build(lv_obj_t *parent, int w, int h)
     lv_obj_set_style_text_line_space(s_page, small ? 3 : 8, 0);
     lv_label_set_long_mode(s_page, LV_LABEL_LONG_MODE_WRAP);
 
+    /* The Networks pages: bigger rows than the settings list — a name and
+     * what it is, at a size read across a counter — and the password wheel,
+     * whose character is as large as the board's fonts allow. Built once,
+     * hidden, like the rest of the menu; a board with the settings tile
+     * never builds this menu at all (muse_ui.c). */
+    const lv_font_t *net_font = muse_lang_montserrat(small ? &lv_font_montserrat_16 : &lv_font_montserrat_20);
+    const lv_font_t *net_sub = muse_lang_montserrat(small ? FONT_COMPACT : &lv_font_montserrat_14);
+#if LV_FONT_MONTSERRAT_48
+    s_font_big = &lv_font_montserrat_48;
+#else
+    s_font_big = &lv_font_montserrat_28;
+#endif
+    s_font_mid = small ? &lv_font_montserrat_20 : &lv_font_montserrat_28;
+    s_net_row_h = small ? 36 : 48;
+    s_net_box_h = h - title_h - hint_h - 1;
+    s_net_rows = s_net_box_h / s_net_row_h;
+    if (s_net_rows > NET_ROWS_MAX) {
+        s_net_rows = NET_ROWS_MAX;
+    }
+    if (s_net_rows < 1) {
+        s_net_rows = 1;
+    }
+    int net_w = w - strip - 2 * pad;
+    s_net_cells = net_w / (small ? 9 : 11);
+    if (s_net_cells < 8) {
+        s_net_cells = 8;
+    }
+
+    s_net_box = lv_obj_create(s_root);
+    lv_obj_remove_style_all(s_net_box);
+    lv_obj_set_size(s_net_box, net_w, s_net_box_h);
+    lv_obj_set_pos(s_net_box, pad, title_h);
+    lv_obj_remove_flag(s_net_box, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_net_box, LV_OBJ_FLAG_HIDDEN);
+    for (int r = 0; r < NET_ROWS_MAX; r++) {
+        lv_obj_t *row = lv_obj_create(s_net_box);
+        lv_obj_remove_style_all(row);
+        lv_obj_set_size(row, net_w, s_net_row_h);
+        lv_obj_set_style_radius(row, small ? 4 : 8, 0);
+        muse_theme_set_style_bg_color(row, lv_color_hex(COLOR_SELECTED), 0);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        s_net_name[r] = label(row, net_font, COLOR_TEXT, "");
+        lv_obj_set_pos(s_net_name[r], small ? 4 : 10, 1);
+        s_net_sub[r] = label(row, net_sub, COLOR_DIM, "");
+        lv_obj_set_pos(s_net_sub[r], small ? 4 : 10, small ? 20 : 27);
+        s_net_row[r] = row;
+    }
+    s_net_msg = label(s_net_box, net_font, COLOR_TEXT, "");
+    lv_obj_set_width(s_net_msg, net_w);
+    lv_obj_set_style_text_line_space(s_net_msg, small ? 3 : 6, 0);
+    lv_label_set_long_mode(s_net_msg, LV_LABEL_LONG_MODE_WRAP);
+
+    s_pick_box = lv_obj_create(s_root);
+    lv_obj_remove_style_all(s_pick_box);
+    lv_obj_set_size(s_pick_box, net_w, s_net_box_h);
+    lv_obj_set_pos(s_pick_box, pad, title_h);
+    lv_obj_remove_flag(s_pick_box, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_pick_box, LV_OBJ_FLAG_HIDDEN);
+    s_pick_ssid = label(s_pick_box, net_font, COLOR_ACCENT, "");
+    lv_obj_set_width(s_pick_ssid, net_w);
+    lv_obj_set_style_text_align(s_pick_ssid, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(s_pick_ssid, LV_LABEL_LONG_MODE_WRAP);
+    s_pick_groups = label(s_pick_box, net_sub, COLOR_DIM, "");
+    lv_obj_set_width(s_pick_groups, net_w);
+    lv_obj_set_style_text_align(s_pick_groups, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(s_pick_groups, 0, s_net_box_h * 14 / 100);
+    s_pick_char = label(s_pick_box, s_font_big, COLOR_TEXT, "");
+    lv_obj_set_width(s_pick_char, net_w);
+    lv_obj_set_style_text_align(s_pick_char, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(s_pick_char, 0, s_net_box_h * 24 / 100);
+    s_pick_prev = label(s_pick_box, s_font_mid, COLOR_DIM, "");
+    lv_obj_set_pos(s_pick_prev, 2, s_net_box_h * 36 / 100);
+    s_pick_next = label(s_pick_box, s_font_mid, COLOR_DIM, "");
+    lv_obj_align(s_pick_next, LV_ALIGN_TOP_RIGHT, -2, s_net_box_h * 36 / 100);
+    s_pick_mask = label(s_pick_box, net_font, COLOR_TEXT, "");
+    lv_obj_set_width(s_pick_mask, net_w);
+    lv_obj_set_style_text_align(s_pick_mask, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(s_pick_mask, 0, s_net_box_h * 66 / 100);
+    char help[128];
+    if (muse_board->keyboard) {
+        strlcpy(help, muse_lang_menu("Arrows step, <> group\nEnter adds, Esc done"), sizeof(help));
+    } else {
+        snprintf(help, sizeof(help), muse_lang_menu("Hold %s: group\nHold %s: done"),
+                 muse_board->aux_button ? muse_board->aux_button : "aux",
+                 muse_board->talk_button ? muse_board->talk_button : "talk");
+    }
+    s_pick_help = label(s_pick_box, net_sub, COLOR_DIM, help);
+    lv_obj_set_width(s_pick_help, net_w);
+    lv_obj_set_style_text_align(s_pick_help, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(s_pick_help, 0, s_net_box_h * 80 / 100);
+
     /* Hints sit next to their buttons, where the face shows their icons. */
     lv_obj_t *rule = lv_obj_create(s_root);
     lv_obj_remove_style_all(rule);
@@ -848,6 +1698,7 @@ bool muse_menu_tick(float now)
     if (!s_root) {
         return false;
     }
+    s_now = now;
     uint8_t k;
     while (xQueueReceive(s_keys, &k, 0) == pdTRUE) {
         s_last_key = now;
@@ -856,7 +1707,11 @@ bool muse_menu_tick(float now)
     if (s_view == VIEW_CLOSED) {
         return false;
     }
-    if (now - s_last_key > IDLE_CLOSE_S) {
+    /* A join or a scan in flight is bounded and answers for itself; typing
+     * a password gets longer than picking a setting, and still closes —
+     * wiped — rather than holding the panel lit all night. */
+    bool busy = s_view == VIEW_NET_JOINING || (s_view == VIEW_NET_PAGE && s_net_page == NP_SCANNING);
+    if (!busy && now - s_last_key > (net_view(s_view) ? NET_IDLE_S : IDLE_CLOSE_S)) {
         muse_menu_close();
         return false;
     }
@@ -872,6 +1727,7 @@ void muse_menu_close(void)
     if (!s_root || s_view == VIEW_CLOSED) {
         return;
     }
+    net_wipe();   /* a password never outlives the menu it was typed in */
     s_view = VIEW_CLOSED;
     s_open = false;
     lv_obj_add_flag(s_root, LV_OBJ_FLAG_HIDDEN);

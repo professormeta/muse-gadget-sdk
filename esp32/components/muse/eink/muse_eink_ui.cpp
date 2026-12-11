@@ -1238,3 +1238,8 @@ extern "C" bool muse_menu_is_open(void)
 {
     return false;
 }
+
+extern "C" bool muse_menu_wants_holds(void)
+{
+    return false;
+}

@@ -66,6 +66,14 @@ static int pokes;
 static void muse_state_poke(void) { pokes++; }
 static bool muse_menu_is_open(void) { return menu_open; }
 static void muse_menu_key(int key) { (void)key; }
+/* No password picker up in these scenarios: no press is ever timed. */
+#define MUSE_MENU_SELECT_HOLD 91
+#define MUSE_MENU_DOWN_HOLD 92
+static bool muse_menu_wants_holds(void) { return false; }
+typedef struct { bool active; } menu_press_t;
+static menu_press_t s_menu_talk;
+static void menu_press_start(menu_press_t *p) { p->active = true; }
+static void menu_press_end(menu_press_t *p, int tap, int hold) { (void)tap; (void)hold; p->active = false; }
 static void set_asleep(bool on, const char *why) {
     (void)why;
     if (asleep && !on) wakes++;

@@ -97,6 +97,7 @@ bool muse_link_talk_press(void) { return pairing; }
 bool muse_link_confirm_press(int64_t released_us, uint32_t down_seq) { (void)released_us; (void)down_seq; return pairing; }
 uint32_t muse_link_prompt_seq(void) { return 0; }   /* the press-before-the-prompt rule: test_pairing_fresh_press */
 bool muse_menu_is_open(void) { return menu; }
+bool muse_menu_wants_holds(void) { return false; }   /* no picker up in these scenarios */
 /* The passcode lock: unlocked unless a scenario locks it. lapse_due: "After 5 min" lapsed in the dark, applied at
  * the next press (muse_passcode_locked_at_press) or the UI's tick. */
 static bool locked, lapse_due;

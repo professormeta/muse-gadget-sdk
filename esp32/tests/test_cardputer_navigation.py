@@ -81,6 +81,9 @@ static bool item_shown(int i) { (void)i; return true; }   /* every row offered *
 static void muse_input_request_power_off(void) { ++power_count; }
 static void muse_link_reset_setup(void) { ++reset_count; }
 static void muse_state_set_caption(const char *p) { (void)p; }
+static bool net_view(view_t v) { return v >= VIEW_NETWORKS; }   /* the Networks views */
+static int net_keys;
+static void net_handle(muse_menu_key_t k) { (void)k; ++net_keys; }
 ''' + function(board, 'poll_buttons') + '\n' + function(menu, 'handle') + '\n' + function(menu, 'value_step') + r'''
 static unsigned key(uint8_t event) { irq = 0; raw = event; return poll_buttons(); }
 static void keyboard_test(void) {
@@ -129,6 +132,9 @@ static void menu_test(void) {
     s_view = VIEW_RESET; handle(MUSE_MENU_SELECT); assert(reset_count == 1);
     s_view = VIEW_STATUS; handle(MUSE_MENU_BACK); assert(s_view == VIEW_LIST);
     s_view = VIEW_BATTERY; handle(MUSE_MENU_BACK); assert(s_view == VIEW_LIST);
+    /* A Networks page takes its keys itself, arrows and holds included. */
+    s_view = VIEW_NET_PICKER; handle(MUSE_MENU_RIGHT); handle(MUSE_MENU_SELECT_HOLD);
+    assert(net_keys == 2 && s_view == VIEW_NET_PICKER);
     /* A page longer than the screen scrolls on Down, then Down goes back. */
     s_view = VIEW_STATUS; page_more = 2;
     handle(MUSE_MENU_DOWN); assert(s_view == VIEW_STATUS);
