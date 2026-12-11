@@ -38,6 +38,7 @@
 #include "boards/board_wxm_wg1200.h"
 #endif
 #include "muse_motion.h"
+#include "muse_state.h"   /* app tones yield to listening/speaking */
 #include "muse_spk_dsp.h"   /* the speech chain, on a board with muse_board_t.speaker_speech_chain */
 
 static const char *TAG = "muse_audio";
@@ -58,6 +59,11 @@ static int64_t s_short_logged_us;   /* each refused open logs, at most once in 1
 /* Opening, closing and the volume and gain setters, which other tasks call:
  * with a board-switched codec supply, none may reach a codec mid-switch. */
 static SemaphoreHandle_t s_lock;
+/* One DMA piece at a time into s_out_stereo: the voice task owned writes
+ * alone until app tones (muse_audio_tone) joined from their own task. Held
+ * per 20 ms piece, never for a whole sound, so speech is delayed by at
+ * most one piece. */
+static SemaphoreHandle_t s_write_lock;
 static int16_t s_in_stereo[MUSE_AUDIO_CHUNK * CHANNELS];
 static int16_t s_in_mono[MUSE_AUDIO_CHUNK];
 static int16_t s_out_stereo[MUSE_AUDIO_CHUNK * CHANNELS];
@@ -275,6 +281,7 @@ static esp_err_t read_input(size_t frames)
 esp_err_t muse_audio_init(int volume, int mic_gain_db)
 {
     s_lock = xSemaphoreCreateMutex();
+    s_write_lock = xSemaphoreCreateMutex();
     ESP_RETURN_ON_FALSE(s_lock, ESP_ERR_NO_MEM, TAG, "audio lock");
     esp_err_t err;
     if (muse_board->mic_init) {
@@ -665,7 +672,10 @@ void muse_audio_write_end(void)
     }
 }
 
-esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames)
+/* force: an app tone (a finder chirp) sounds even with the speaker switched
+ * off or motion-quiet -- the day the gadget is lost is the day it's muted.
+ * Only muse_audio_tone passes it; speech and UI sounds never do. */
+static esp_err_t write_chained(const int16_t *mono, size_t frames, bool force)
 {
     bool mirror_only = muse_mirror_audio_playback(mono, frames);
     if (muse_board->mic_init) {
@@ -679,21 +689,115 @@ esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames)
     /* Speaker off still plays silence at the same pace, so captions timed to
      * the audio scroll as if it were heard. */
     while (frames) {
-        bool mute = mirror_only || !muse_settings_speaker_on() || muse_motion_quiet();
+        bool mute = !force && (mirror_only || !muse_settings_speaker_on() || muse_motion_quiet());
         /* Pieces that stay in one DMA buffer, so a barge-in's clear knows where each went (muse_audio_tx.h). */
+        if (s_write_lock) {
+            xSemaphoreTake(s_write_lock, portMAX_DELAY);
+        }
         size_t n = muse_audio_tx_note_begin(frames > MUSE_AUDIO_CHUNK ? MUSE_AUDIO_CHUNK : frames);
         for (size_t i = 0; i < n; i++) {
             s_out_stereo[2 * i] = mute ? 0 : mono[i];
             s_out_stereo[2 * i + 1] = mute ? 0 : mono[i];
         }
-        if (esp_codec_dev_write(s_spk, s_out_stereo, n * CHANNELS * sizeof(int16_t)) != ESP_CODEC_DEV_OK) {
-            return ESP_FAIL;
+        esp_err_t werr = esp_codec_dev_write(s_spk, s_out_stereo, n * CHANNELS * sizeof(int16_t)) == ESP_CODEC_DEV_OK
+            ? ESP_OK : ESP_FAIL;
+        if (werr == ESP_OK) {
+            muse_audio_tx_note_write(mono, n, mute);   /* in the DMA now: what a clear can hand back */
         }
-        muse_audio_tx_note_write(mono, n, mute);   /* in the DMA now: what a clear can hand back */
+        if (s_write_lock) {
+            xSemaphoreGive(s_write_lock);
+        }
+        if (werr != ESP_OK) {
+            return werr;
+        }
         mono += n;
         frames -= n;
     }
     return ESP_OK;
+}
+
+esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames)
+{
+    return write_chained(mono, frames, false);
+}
+
+/*
+ * An app's tone (the speaker device, board_capabilities.c): synthesized here
+ * and played on a small task of its own, so the app never blocks (the
+ * registry's rule) and the voice task's speech chain is never touched --
+ * tones go in unchained. One at a time: a tone asked for while one plays, or
+ * while Muse listens or speaks, is refused (the app's next note tries
+ * again), and a tone in flight stops within one 20 ms piece if a turn
+ * starts. Deliberately overrides Speaker Off, motion-quiet and the saved
+ * volume for its duration (codec to full, the caller's volume as amplitude,
+ * saved volume restored after): this is a finder's chirp, and the day the
+ * gadget is lost is the day it's muted.
+ */
+static TaskHandle_t s_tone_task;
+static volatile bool s_tone_busy;
+static struct { float hz; int ms; int volume; } s_tone;
+
+static bool voice_busy(void)
+{
+    muse_mode_t m = muse_state_mode(NULL);
+    return m == MUSE_MODE_LISTENING || m == MUSE_MODE_SPEAKING;
+}
+
+static void tone_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        float hz = s_tone.hz;
+        int total = MUSE_AUDIO_RATE * s_tone.ms / 1000;
+        float amp = 16000.0f * s_tone.volume / 100.0f;
+        /* Full codec volume for the tone; the saved one back after. With
+         * the audio lock, as every codec setter goes. */
+        LOCK();
+        apply_volume(100);
+        unlock();
+        float phase = 0;
+        int done = 0;
+        while (done < total && !voice_busy()) {
+            int16_t buf[MUSE_AUDIO_CHUNK];
+            int n = total - done > MUSE_AUDIO_CHUNK ? MUSE_AUDIO_CHUNK : total - done;
+            for (int i = 0; i < n; i++) {
+                phase += 2.0f * (float)M_PI * hz / MUSE_AUDIO_RATE;
+                /* 5 ms fades, no clicks; a touch of 2nd harmonic carries
+                 * on a small speaker. */
+                int at = done + i, fade = MUSE_AUDIO_RATE / 200;
+                float env = at < fade ? (float)at / fade
+                    : total - at < fade ? (float)(total - at) / fade : 1.0f;
+                buf[i] = (int16_t)((sinf(phase) + 0.2f * sinf(2.0f * phase)) * env * amp / 1.2f);
+            }
+            if (write_chained(buf, n, true) != ESP_OK) {
+                break;   /* codecs closed (resting) or gone: the next note retries */
+            }
+            done += n;
+        }
+        LOCK();
+        apply_volume(muse_settings_volume());
+        unlock();
+        s_tone_busy = false;
+    }
+}
+
+bool muse_audio_tone(float hz, int ms, int volume)
+{
+    if (!s_spk || muse_board->mic_init || s_tone_busy || voice_busy()) {
+        return false;
+    }
+    if (!s_tone_task
+        && xTaskCreate(tone_task, "app_tone", 3072, NULL, 4, &s_tone_task) != pdPASS) {
+        s_tone_task = NULL;
+        return false;
+    }
+    s_tone.hz = hz;
+    s_tone.ms = ms;
+    s_tone.volume = volume;
+    s_tone_busy = true;
+    xTaskNotifyGive(s_tone_task);
+    return true;
 }
 
 float muse_audio_dbfs(const int16_t *mono, size_t frames)

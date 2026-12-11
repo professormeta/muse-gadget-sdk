@@ -67,6 +67,28 @@ static int muse_link_wifi_proxy_get(const char *s, network_proxy_config_t *p) {
     *p = saved;
     return known(s) ? 0 : -1;
 }
+/* The Wi-Fi words beside the proxy's (wifi_add/wifi_list/wifi_forget):
+ * the keeper's queue and saved list, in miniature. The password is kept
+ * only so the test can prove no reply ever carries it. */
+#define MUSE_SSID_MAX 32
+#define MUSE_PASS_MAX 64
+#define MUSE_WIFI_SAVED_MAX 8
+typedef struct { char ssid[MUSE_SSID_MAX + 1]; bool hidden; } muse_wifi_saved_t;
+static char added_ssid[33], added_pass[65];
+static bool muse_link_wifi_set(const char *s, const char *pass) {
+    snprintf(added_ssid, sizeof(added_ssid), "%s", s);
+    snprintf(added_pass, sizeof(added_pass), "%s", pass);
+    return true;
+}
+static void muse_wifi_apply(void) {}
+static int muse_wifi_saved(muse_wifi_saved_t *out, int max) {
+    (void)max;
+    int n = 0;
+    if (added_ssid[0]) { snprintf(out[n].ssid, sizeof(out[n].ssid), "%s", added_ssid); out[n].hidden = false; n++; }
+    snprintf(out[n].ssid, sizeof(out[n].ssid), "Office"); out[n].hidden = false; n++;
+    return n;
+}
+static void muse_wifi_forget(const char *s) { if (!strcmp(s, added_ssid)) added_ssid[0] = 0; }
 #else
 static bool wifi_known_get_proxy(const char *s, network_proxy_config_t *p) { *p = saved; return known(s); }
 static int esp_wifi_get_config(int mode, wifi_config_t *out) { (void)mode; memcpy(out->sta.ssid, "Office", 7); return 0; }
@@ -78,7 +100,11 @@ int main(void) {
     char line[2048];
     while (fgets(line, sizeof(line), stdin)) {
         line[strcspn(line, "\r\n")] = 0;
-        if (!proxy_command(line)) return 3;
+        if (proxy_command(line)) continue;
+#if CONFIG_MUSE_ENABLED
+        if (wifi_command(line)) continue;
+#endif
+        return 3;
     }
     return 0;
 }
@@ -130,6 +156,24 @@ int main(void) {
         lines = self.run_commands(self.binaries[0], [{"ssid": "Office", "proxy": {"type": "http", "host": "proxy.example", "port": 99}}])
         self.assertEqual(lines, ["@wifi_proxy error storage_or_unknown_network"])
 
+    def test_wifi_words_add_list_forget_without_leaking_the_password(self):
+        binary = self.binaries[1]   # Muse builds only: the keeper owns the save
+        commands = ["wifi_add=" + json.dumps({"ssid": "Home", "password": "secret-pass"}),
+                    "wifi_list",
+                    "wifi_add=" + json.dumps({"ssid": "x" * 33, "password": "secret-pass"}),
+                    "wifi_forget=" + json.dumps({"ssid": "Home"}),
+                    "wifi_forget=" + json.dumps({"ssid": "Nope"})]
+        result = run_child([str(binary)], input="\n".join(commands) + "\n",
+                           capture_output=True, text=True, timeout=3)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertNotIn("secret-pass", "\n".join(lines))
+        self.assertEqual(lines[0], "@wifi_add saving")
+        nets = json.loads(lines[1].removeprefix("@wifi_list "))["networks"]
+        self.assertEqual([n["ssid"] for n in nets], ["Home", "Office"])
+        self.assertEqual(lines[2], "@wifi_add error invalid")
+        self.assertEqual(lines[3], "@wifi_forget forgetting")
+        self.assertEqual(lines[4], "@wifi_forget error unknown_network")
 
 if __name__ == "__main__":
     unittest.main()

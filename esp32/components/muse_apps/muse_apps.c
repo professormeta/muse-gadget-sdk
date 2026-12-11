@@ -1312,6 +1312,12 @@ static void run_failed(const req_t *r, bool covered, const char *code, const cha
 
 static void run(req_t *r)
 {
+    /* Asked for, whoever asked: a remote app.run (a finder flashing HERE!)
+     * must light a dark screen, exactly as the launcher does. At the start,
+     * so the codecs and Wi-Fi also come back from rest during the fetch. A
+     * run that then fails leaves the screen awake briefly, as a press would. */
+    muse_state_set_asleep(false);
+    muse_state_poke();
     bool covered = s_app.running || s_launcher;   /* the view has the screen already */
     stop(GADGET_STOP_REPLACED, NULL, true);
     hide_launcher(true);

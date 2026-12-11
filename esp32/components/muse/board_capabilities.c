@@ -23,6 +23,7 @@
 #include "muse_board.h"
 #include "capabilities_registry.h"
 #include "muse_state.h"
+#include "muse_audio.h"
 
 /* The well-known battery, exactly as components/muse_apps/sdk/api/api.json has it. */
 static const capability_field_t s_battery_fields[] = {
@@ -164,9 +165,46 @@ void board_capabilities_capacitive_sample(unsigned owner, bool held, uint32_t po
     last_us = now_us;
 }
 
+/* The well-known speaker, exactly as components/muse_apps/sdk/api/api.json
+ * has it. Declared there since the apps API shipped; this is its first
+ * driver. The tone itself is muse_audio_tone's: non-blocking, one at a
+ * time, refused while Muse listens or speaks, and deliberately audible
+ * with the speaker switched off (a finder's chirp). The registry maps a
+ * refusal to ERR_FAILED, not the API text's ERR_BUSY -- the dispatcher
+ * (muse_apps_dev.c) has no way for a driver to say busy yet. */
+static int speaker_call(const capability_t *dev, int action, const float *params, int n_params, const char *text)
+{
+    (void)dev;
+    (void)text;
+    if (action != 0 || n_params < 3) {
+        return -1;
+    }
+    /* Ranges already checked by the dispatcher against the params below. */
+    return muse_audio_tone(params[0], (int)(params[1] + 0.5f), (int)(params[2] + 0.5f)) ? 0 : -1;
+}
+
+static const capability_field_t s_tone_params[] = {
+    {"hz", "Hz", 100, 8000},
+    {"ms", "ms", 1, 2000},
+    {"volume", "%", 0, 100},
+};
+static const capability_action_t s_speaker_actions[] = {
+    {"tone", "Plays a tone.", s_tone_params, 3, false},
+};
+static const capability_t s_speaker = {
+    .name = "speaker",
+    .desc = "Beeps on the gadget's speaker; refused while Muse listens or speaks. Sounds even with the speaker switched off, so a finder app can be heard.",
+    .actions = s_speaker_actions,
+    .n_actions = 1,
+    .call = speaker_call,
+};
+
 void board_capabilities_init(void)
 {
     if (muse_board && muse_board->read_power) {
         capabilities_registry_register(&s_battery);
+    }
+    if (muse_board && muse_board->audio_init) {   /* mic_init boards have no speaker */
+        capabilities_registry_register(&s_speaker);
     }
 }

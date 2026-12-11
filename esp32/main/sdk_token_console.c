@@ -119,8 +119,87 @@ done:
     return true;
 }
 
+#if CONFIG_MUSE_ENABLED
+/* Wi-Fi over the wired console, for boards whose menu can't type a password
+ * (two-button sticks: Settings has an on/off toggle, and the phone app won't
+ * re-discover a gadget it already paired, so a second network had no door).
+ * USB only, like the token and proxy words: whoever holds the cable could
+ * reflash the gadget anyway. The save itself is the touch screens' own path
+ * (muse_link_wifi_set -> the keeper task, which owns NVS and the setup gate);
+ * this console task only parses and queues. The new network goes first and
+ * the keeper joins it; earlier networks stay saved. Passwords are never
+ * logged or echoed, and the line buffer is wiped by the reader after us.
+ *   >wifi_add={"ssid":"Home","password":"..."}   (password optional: open)
+ *   >wifi_list                                    SSIDs only, never passwords
+ *   >wifi_forget={"ssid":"Home"}
+ * A typed name no scan has seen is saved as possibly hidden, exactly as a
+ * typed Settings entry is (op_wifi_set), so hidden networks work too. */
+static bool wifi_command(const char *line) {
+    if (!strcmp(line, "wifi_list")) {
+        muse_wifi_saved_t saved[MUSE_WIFI_SAVED_MAX];
+        int n = muse_wifi_saved(saved, MUSE_WIFI_SAVED_MAX);
+        cJSON *root = cJSON_CreateObject();
+        cJSON *nets = cJSON_CreateArray();
+        bool built = root && nets;
+        for (int i = 0; built && i < n; i++) {
+            cJSON *one = cJSON_CreateObject();
+            built = one && cJSON_AddStringToObject(one, "ssid", saved[i].ssid)
+                && cJSON_AddBoolToObject(one, "hidden", saved[i].hidden);
+            if (built) cJSON_AddItemToArray(nets, one); else cJSON_Delete(one);
+        }
+        built = built && cJSON_AddItemToObject(root, "networks", nets);
+        if (!built && nets && root && !cJSON_GetObjectItem(root, "networks")) cJSON_Delete(nets);
+        char *text = built ? cJSON_PrintUnformatted(root) : NULL;
+        printf("@wifi_list %s\n", text ? text : "error memory");
+        cJSON_free(text);
+        cJSON_Delete(root);
+        fflush(stdout);
+        return true;
+    }
+    const char *add = "wifi_add=";
+    const char *forget = "wifi_forget=";
+    bool is_add = !strncmp(line, add, strlen(add));
+    if (!is_add && strncmp(line, forget, strlen(forget))) return false;
+    cJSON *root = cJSON_Parse(line + strlen(is_add ? add : forget));
+    cJSON *ssid = cJSON_GetObjectItemCaseSensitive(root, "ssid");
+    cJSON *pass = cJSON_GetObjectItemCaseSensitive(root, "password");
+    const char *result = "error invalid";
+    if (cJSON_IsString(ssid) && ssid->valuestring[0]
+        && strlen(ssid->valuestring) <= MUSE_SSID_MAX
+        && (!pass || (cJSON_IsString(pass) && strlen(pass->valuestring) <= MUSE_PASS_MAX))) {
+        if (is_add) {
+            /* Queued to the keeper: NVS write under the setup gate, then it
+             * joins the new first network. "saving", not "saved": the write
+             * lands on the keeper's next pass, as wifi_proxy= reports. */
+            result = muse_link_wifi_set(ssid->valuestring,
+                                         pass ? pass->valuestring : "")
+                ? "saving" : "error not_ready";
+            if (result[0] == 's') muse_wifi_apply();
+        } else {
+            muse_wifi_saved_t saved[MUSE_WIFI_SAVED_MAX];
+            int n = muse_wifi_saved(saved, MUSE_WIFI_SAVED_MAX);
+            result = "error unknown_network";
+            for (int i = 0; i < n; i++) {
+                if (!strcmp(saved[i].ssid, ssid->valuestring)) {
+                    muse_wifi_forget(ssid->valuestring);
+                    result = "forgetting";
+                    break;
+                }
+            }
+        }
+    }
+    network_proxy_delete_json(root);   /* wipes strings: the password goes too */
+    printf("@%s %s\n", is_add ? "wifi_add" : "wifi_forget", result);
+    fflush(stdout);
+    return true;
+}
+#endif
+
 bool sdk_token_console_command(const char *line) {
     if (proxy_command(line)) return true;
+#if CONFIG_MUSE_ENABLED
+    if (wifi_command(line)) return true;
+#endif
     if (!strcmp(line, "version")) {
         // The web flasher reads the version back before it says Done.
         printf("@version %s\n", esp_app_get_description()->version);

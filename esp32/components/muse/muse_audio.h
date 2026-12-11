@@ -109,3 +109,8 @@ float muse_audio_level(const int16_t *mono, size_t frames);
 void muse_audio_chirp(int rising);
 /* Two-note "ping" for a reply that just arrived. */
 void muse_audio_notify(void);
+/* An app's tone (the speaker device): hz for ms at volume % amplitude, on
+ * its own task, overriding Speaker Off and the saved volume for its
+ * duration (a finder's chirp). False while a tone plays, while Muse
+ * listens or speaks, or where there's no speaker. */
+bool muse_audio_tone(float hz, int ms, int volume);
