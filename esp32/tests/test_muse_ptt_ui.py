@@ -119,6 +119,7 @@ class StopWatchPTT(unittest.TestCase):
                     command.append(str(MUSE / 'muse_mic_ring.c'))   # the real ring state (input: the bench's >ring=)
                 if kind == 'input':
                     command.append(str(MUSE / 'muse_charged.c'))   # what counts as charged
+                    command.append(str(MUSE / 'muse_power.c'))     # the nap's battery-saver guard
                 if kind == 'voice':
                     command.append(str(MUSE / 'muse_turn_dot.c'))   # the turn dot follows the face's mode
                 if kind == 'voice' and (board, realtime) in WAKEWORD_BUILDS:

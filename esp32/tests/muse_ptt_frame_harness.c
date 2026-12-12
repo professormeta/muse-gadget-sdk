@@ -53,6 +53,7 @@ static void update_card_wake(void) {}   /* test_muse_ptt_ui */
 static void volume_watch(void) {}   /* The outside volume overlay */
 static void volume_hint_sync(void) {}
 static bool muse_menu_tick(float now) { (void)now; return false; }
+static bool muse_splash_tick(void) { return false; }   /* the boot splash (v6) */
 static int lv_obj_get_scroll_x(void *obj) { (void)obj; return 0; }
 static int lv_obj_get_x(void *obj) { (void)obj; return 0; }   /* the home tile's place in the tileview */
 static void invalidate_muse(void) {}
