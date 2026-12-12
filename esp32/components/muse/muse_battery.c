@@ -15,6 +15,7 @@
  */
 
 #include "muse_battery.h"
+#include "muse_power.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -476,6 +477,9 @@ muse_battery_level_t muse_battery_low_level(void)
  * USB nothing is low and nothing shuts down (muse_battery_policy_step). */
 static void check_low(const muse_power_t *p)
 {
+    /* The v6 layer (muse_power.h) steps on every reading, changed level
+     * or not: its guard and once-only warnings are its own state. */
+    muse_power_note_reading(p->battery_pct, p->usb || p->charging);
     muse_battery_level_t was = s_low.level;
     muse_battery_level_t now = muse_battery_policy_step(&s_low, &s_low_thresholds, p->battery_pct, p->battery_mv,
                                                         p->usb);

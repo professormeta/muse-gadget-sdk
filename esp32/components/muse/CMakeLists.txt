@@ -30,6 +30,7 @@ if(CONFIG_MUSE_ENABLED)
         "muse_state.c"
         "muse_options.c"
         "muse_battery.c"
+        "muse_power.c"          # the v6 low-battery guard's shared state (muse_power.h)
         "muse_battery_policy.c"
         "muse_charge_dark.c"
         "muse_charge_dark_core.c"
@@ -97,7 +98,7 @@ if(CONFIG_MUSE_ENABLED)
     else()
         # The LVGL UI: the face, home, menu, Settings, keypad and passcode screens. The v1.0 home's icon set and
         # passcode screens only with BLE gadget audio (muse_home_ui.h).
-        list(APPEND srcs "muse_ui.c")
+        list(APPEND srcs "muse_ui.c" "muse_splash.c")   # muse_splash.c: the v6 boot/charging splash over the face
         if(CONFIG_MUSE_GADGET_BLE_AUDIO)
             list(APPEND srcs "muse_icons.c")
         endif()

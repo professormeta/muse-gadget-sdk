@@ -111,6 +111,7 @@ def build_harness(out: Path, *defines: str) -> Path:
             str(ROOT / "components" / "muse"),
             str(ROOT / "tests" / "muse_battery_harness.c"),   # includes muse_battery.c
             str(ROOT / "components" / "muse" / "muse_battery_policy.c"),
+            str(ROOT / "components" / "muse" / "muse_power.c"),   # check_low steps the v6 guard state
             "-o",
             str(out),
         ],

@@ -65,6 +65,7 @@
 #include "muse_link.h"
 #include "muse_mem.h"
 #include "muse_menu.h"
+#include "muse_splash.h"
 #if CONFIG_MUSE_MIRROR
 #include "muse_mirror.h"
 #endif
@@ -4044,6 +4045,7 @@ static void frame_tick_body(void)
     }
 #endif
     run_posted();   /* a bench press that reads LVGL's objects (muse_ui_run_in_lvgl) */
+    muse_splash_tick();   /* the boot splash, over the face until the session is ready */
 #if LV_USE_SNAPSHOT
     if (s_bench_page >= 0) {
         bool settings = s_bench_page != 0;
@@ -4372,6 +4374,10 @@ esp_err_t muse_ui_start(void)
         muse_menu_build(lv_screen_active(), s_w, s_h);
     }
     build_overlays();
+    /* The boot splash goes on last, over the face just built: it is the
+     * first thing shown, and the frame tick takes it down when the
+     * session is ready (muse_splash.h). No delay is added for it. */
+    muse_splash_build(lv_screen_active(), s_w, s_h);
     s_frame_timer = lv_timer_create(frame_tick, muse_board->frame_ms, NULL);
     lv_timer_create(mode_watch, MODE_WATCH_MS, NULL);
     muse_perf_start(disp, s_indev);

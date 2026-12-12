@@ -17,6 +17,9 @@
 #include "muse_theme_lvgl.h"
 #include "muse_menu.h"
 #include "muse_menu_wifi.h"
+#include "muse_power.h"
+#include "muse_restart.h"
+#include "muse_splash.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -104,6 +107,7 @@ typedef enum {
     ITEM_RESET,
     ITEM_SLEEP_NOW,
     ITEM_POWER,
+    ITEM_RESTART,
     ITEM_CLOSE,
     ITEM_COUNT,
 } item_t;
@@ -138,6 +142,7 @@ static const char *const ITEM_NAMES[ITEM_COUNT] = {
     [ITEM_RESET] = "Reset pairing",
     [ITEM_SLEEP_NOW] = "Screen off",
     [ITEM_POWER] = "Power off",
+    [ITEM_RESTART] = "Restart",
     [ITEM_CLOSE] = "Close menu",
 };
 
@@ -172,6 +177,7 @@ static const char *const ITEM_ACTIONS[ITEM_COUNT] = {
     [ITEM_RESET] = "Select",
     [ITEM_SLEEP_NOW] = "Select",
     [ITEM_POWER] = "Select",
+    [ITEM_RESTART] = "Select",
     [ITEM_CLOSE] = "Close",
 };
 
@@ -192,6 +198,7 @@ typedef enum {
     VIEW_STATUS,
     VIEW_BATTERY,
     VIEW_POWER,
+    VIEW_RESTART,
     VIEW_RESET,
     VIEW_NETWORKS,      /* the saved networks, and adding one (below) */
     VIEW_NET_SCAN,
@@ -220,6 +227,7 @@ static lv_obj_t *s_list;
 static lv_obj_t *s_rows[ITEM_COUNT];
 static lv_obj_t *s_values[ITEM_COUNT];
 static lv_obj_t *s_page;        /* status and power-off confirmation text */
+static bool s_status_saver_note;   /* this Status opening took the battery saver's note (muse_power.h) */
 static lv_obj_t *s_page_box;    /* s_page's window, which scrolls a page that runs past it */
 static lv_obj_t *s_hint_down;
 static lv_obj_t *s_hint_select;
@@ -412,6 +420,14 @@ static void status_text(char *buf, size_t n)
              w.state == MUSE_WIFI_CONNECTED ? w.ip : "-", muse_lang_menu(muse_link_state_name(muse_link_state())),
              muse_lang_menu(muse_hatch_state_name(h.state)), phone, batt,
              esp_app_get_description()->version);
+    if (s_status_saver_note) {
+        /* The reserve guard was on while the gadget slept: say so once,
+         * on the first Status page opened after the wake. */
+        size_t used = strlen(buf);
+        if (used < n) {
+            snprintf(buf + used, n - used, "%s", muse_lang_menu("\nBATTERY SAVER\nRING OFF <15%"));
+        }
+    }
     muse_text_to_label(buf, n);   /* network and phone names can have curly quotes */
 }
 
@@ -1248,7 +1264,7 @@ static void show(view_t view)
     lv_obj_set_flag(s_net_box, LV_OBJ_FLAG_HIDDEN, !net_view(view) || view == VIEW_NET_PICKER);
     lv_obj_set_flag(s_pick_box, LV_OBJ_FLAG_HIDDEN, view != VIEW_NET_PICKER);
     lv_obj_scroll_to_y(s_page_box, 0, LV_ANIM_OFF);
-    bool danger = view == VIEW_POWER || view == VIEW_RESET;
+    bool danger = view == VIEW_POWER || view == VIEW_RESTART || view == VIEW_RESET;
     muse_theme_set_style_text_color(s_hint_select, lv_color_hex(danger ? COLOR_DANGER : COLOR_TEXT), 0);
 
     if (net_view(view)) {
@@ -1258,6 +1274,8 @@ static void show(view_t view)
     }
     switch (view) {
     case VIEW_STATUS:
+        s_status_saver_note = muse_power_saver_note_take();
+        /* fall through */
     case VIEW_BATTERY:
         set_text(s_title, view == VIEW_STATUS ? "Status" : "Battery");
         set_text(s_hint_down, muse_board->keyboard ? "Esc Back" : "Back");
@@ -1276,6 +1294,13 @@ static void show(view_t view)
         page_hint();
         break;
     }
+    case VIEW_RESTART:
+        set_text(s_title, "Restart");
+        set_text(s_page, "Restart Muse?\n\nIt will be back in a few seconds.");
+        set_text(s_hint_down, muse_board->keyboard ? "Esc Cancel" : "Cancel");
+        select_hint("Restart");
+        page_hint();
+        break;
     case VIEW_RESET:
         set_text(s_title, "Reset pairing");
         set_text(s_page, "Forget Wi-Fi and the Muse app pairing, then restart?");
@@ -1387,6 +1412,9 @@ static void activate(int item, int direction)
     case ITEM_POWER:
         show(VIEW_POWER);
         return;
+    case ITEM_RESTART:
+        show(VIEW_RESTART);
+        return;
     case ITEM_CLOSE:
     default:
         muse_menu_close();
@@ -1433,6 +1461,7 @@ static void handle(muse_menu_key_t key)
         }
         break;
     case VIEW_POWER:
+    case VIEW_RESTART:
     case VIEW_RESET:
         if ((key == MUSE_MENU_DOWN || key == MUSE_MENU_UP) && page_scroll(key == MUSE_MENU_DOWN ? 1 : -1)) {
             page_hint();   /* the rest of the question; an arrow still never confirms */
@@ -1441,9 +1470,16 @@ static void handle(muse_menu_key_t key)
             show(VIEW_LIST);
         } else if (key == MUSE_MENU_SELECT) {
             bool power = s_view == VIEW_POWER;
+            bool restart = s_view == VIEW_RESTART;
             muse_menu_close();
             if (power) muse_input_request_power_off();
-            else {
+            else if (restart) {
+                muse_state_set_caption("Restarting...");
+                /* A planned restart, marked as one and handed to the
+                 * restart task (this is the UI's stack): muse_restart()
+                 * leaves its marker, then esp_restart() (muse_restart.h). */
+                muse_restart_soon(MUSE_RESTART_OTHER);
+            } else {
                 muse_state_set_caption("Resetting...");
                 muse_link_reset_setup();
             }
@@ -1456,6 +1492,7 @@ static void handle(muse_menu_key_t key)
 
 void muse_menu_key(muse_menu_key_t key)
 {
+    muse_splash_dismiss();   /* a button press takes the boot splash down (muse_splash.h) */
     if (s_keys) {
         uint8_t k = (uint8_t)key;
         xQueueSend(s_keys, &k, 0);
@@ -1548,7 +1585,7 @@ void muse_menu_build(lv_obj_t *parent, int w, int h)
         lv_obj_set_style_radius(r, small ? 3 : 8, 0);
         muse_theme_set_style_bg_color(r, lv_color_hex(COLOR_SELECTED), 0);
         lv_obj_remove_flag(r, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-        uint32_t color = i == ITEM_POWER ? COLOR_DANGER : COLOR_TEXT;
+        uint32_t color = i == ITEM_POWER || i == ITEM_RESTART ? COLOR_DANGER : COLOR_TEXT;
         lv_obj_align(label(r, font, color, ITEM_NAMES[i]), LV_ALIGN_LEFT_MID, 0, 0);
         s_values[i] = label(r, font, COLOR_ACCENT, "");
         lv_obj_align(s_values[i], LV_ALIGN_RIGHT_MID, 0, 0);

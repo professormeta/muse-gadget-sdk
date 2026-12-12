@@ -79,6 +79,9 @@ static void page_hint(void) {}
 static void activate(int item, int dir) { activated = item; direction = dir; }
 static bool item_shown(int i) { (void)i; return true; }   /* every row offered */
 static void muse_input_request_power_off(void) { ++power_count; }
+static int restart_count;
+#define MUSE_RESTART_OTHER 1
+static void muse_restart_soon(int why) { (void)why; ++restart_count; }
 static void muse_link_reset_setup(void) { ++reset_count; }
 static void muse_state_set_caption(const char *p) { (void)p; }
 static bool net_view(view_t v) { return v >= VIEW_NETWORKS; }   /* the Networks views */
@@ -129,6 +132,7 @@ static void menu_test(void) {
         }
     }
     s_view = VIEW_POWER; handle(MUSE_MENU_SELECT); assert(power_count == 1);
+    s_view = VIEW_RESTART; handle(MUSE_MENU_SELECT); assert(restart_count == 1);
     s_view = VIEW_RESET; handle(MUSE_MENU_SELECT); assert(reset_count == 1);
     s_view = VIEW_STATUS; handle(MUSE_MENU_BACK); assert(s_view == VIEW_LIST);
     s_view = VIEW_BATTERY; handle(MUSE_MENU_BACK); assert(s_view == VIEW_LIST);

@@ -77,6 +77,7 @@
 #include "muse_home.h"
 #endif
 #include "muse_menu.h"
+#include "muse_power.h"
 #if CONFIG_MUSE_MIRROR
 #include "muse_mirror.h"
 #endif
@@ -1261,7 +1262,9 @@ static bool update_power(void)
  * max modem sleep, so a remote ask — an app.run, a finder ring — lands
  * within about a beacon interval and wakes the screen. Wi-Fi only leaves
  * after MUSE_WIFI_AWAY_NAP_MS in low power with no connection at all (the
- * keeper's scans and retries buying nothing), or at once for the bench's
+ * keeper's scans and retries buying nothing), at once under the battery
+ * reserve guard (muse_power.h: at or below 15 % unplugged, connection or
+ * not), or at once for the bench's
  * ">nap"; it rejoins when the screen wakes or USB power arrives. Not while
  * a voice note recorded offline waits to go (for a while). Returns true
  * while napping.
@@ -1277,8 +1280,9 @@ static bool update_wifi_nap(TickType_t now, bool paused)
     /* The radio is only asked in low power (once a rest wait, not every
      * poll); out of it the away clock doesn't run. */
     bool connected = !(paused && s_cpu_low) || muse_wifi_connected();
-    bool nap = muse_wifi_nap_want(&away, (uint32_t)now, (uint32_t)pdMS_TO_TICKS(MUSE_WIFI_AWAY_NAP_MS),
-                                  paused, s_cpu_low, connected, muse_voice_notes_waiting(), s_nap_now);
+    bool nap = muse_wifi_nap_want_guarded(&away, (uint32_t)now, (uint32_t)pdMS_TO_TICKS(MUSE_WIFI_AWAY_NAP_MS),
+                                          paused, s_cpu_low, connected, muse_voice_notes_waiting(), s_nap_now,
+                                          muse_power_guard_on());
     if (nap != napping) {
         napping = nap;
         ESP_LOGI(TAG, "Wi-Fi %s", nap ? (s_nap_now ? "napping (bench)" : "napping (no network)") : "waking");

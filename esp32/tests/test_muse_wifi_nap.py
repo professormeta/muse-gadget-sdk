@@ -18,7 +18,9 @@ power, so a remote app.run can still land and wake it. Only low power with
 no connection at all naps, after ten continuous minutes (the keeper's scans
 and retries buying nothing), and any connection or leaving low power starts
 that clock over. The bench's ">nap" still leaves Wi-Fi at once, and a voice
-note waiting to go still vetoes the nap."""
+note waiting to go still vetoes the nap. The guarded want (v6) is in
+tests/test_muse_power.py's companion cases here: under the battery
+reserve guard a sleeping gadget naps at once, connected or not."""
 
 import os
 import subprocess
@@ -89,6 +91,18 @@ int main(void)
     bad += want(&w, near, true, true, false, false, false);
     bad += want(&w, near + AWAY - 1, true, true, false, false, false);
     bad += !want(&w, near + AWAY, true, true, false, false, false);
+    /* v6: the battery reserve guard naps at once in low power, working
+     * connection or not — but never awake, never unpaused, and never
+     * over a waiting voice note. With the guard off it is the plain
+     * policy: a connected gadget still never naps. */
+    muse_wifi_nap_t g = { 0 };
+    bad += !muse_wifi_nap_want_guarded(&g, 0, AWAY, true, true, true, false, false, true);
+    bad += !muse_wifi_nap_want_guarded(&g, MIN, AWAY, true, true, false, false, false, true);
+    bad += muse_wifi_nap_want_guarded(&g, 2 * MIN, AWAY, false, true, true, false, false, true);
+    bad += muse_wifi_nap_want_guarded(&g, 3 * MIN, AWAY, true, false, true, false, false, true);
+    bad += muse_wifi_nap_want_guarded(&g, 4 * MIN, AWAY, true, true, true, true, false, true);
+    bad += muse_wifi_nap_want_guarded(&g, 5 * MIN, AWAY, true, true, true, false, false, false);
+    bad += muse_wifi_nap_want_guarded(&g, 12 * 60 * MIN, AWAY, true, true, true, false, false, false);
     printf("%s\n", bad ? "BAD" : "ok");
     return bad;
 }

@@ -51,12 +51,14 @@
  * point rebooting or a brief drop mid-sleep is ridden out by the keeper's
  * own retries instead of stranding the gadget offline until touched.
  *
- * Deliberately no setting, no network list, no battery cutoff: a finder
- * that quietly stops answering at some percentage (a voltage curve's
- * estimate, on this board) or on some networks is a finder that fails
- * exactly when it is looked for. The escapes stay the obvious ones —
- * Wi-Fi off in Settings, or power off. On USB power nothing here ever
- * applied (the display only pauses on battery) and still doesn't.
+ * Deliberately no setting and no network list: a finder that quietly
+ * stops answering on some networks is a finder that fails exactly when
+ * it is looked for. The escapes stay the obvious ones — Wi-Fi off in
+ * Settings, or power off. On USB power nothing here ever applied (the
+ * display only pauses on battery) and still doesn't. One battery
+ * exception arrived with v6, and only in the reserve: the guarded want
+ * below lets a gadget at or below 15 % unplugged nap while asleep
+ * (muse_power.h) — above the reserve this paragraph stands as written.
  *
  * The bench's ">nap" still leaves Wi-Fi at once, connected or not, so the
  * napping draw can be measured against the reachable one. A voice note
@@ -96,6 +98,25 @@ static inline bool muse_wifi_nap_want(muse_wifi_nap_t *s, uint32_t now, uint32_t
     }
     bool away_long = s->away && now - s->away_since >= away_ticks;
     return paused && !notes_waiting && (nap_now || (cpu_low && away_long));
+}
+
+/*
+ * The battery reserve guard's version (muse_power.h, v6): with the
+ * guard on — unplugged at or below 15 % — a sleeping gadget in low
+ * power naps at once, working connection or not, because the reserve
+ * is worth more than reachability that spends it. Everything else is
+ * the plain policy above, unchanged: the bench's ">nap", a waiting
+ * voice note's veto, and every disconnected case behave exactly as
+ * before, and with the guard off this is muse_wifi_nap_want itself.
+ */
+static inline bool muse_wifi_nap_want_guarded(muse_wifi_nap_t *s, uint32_t now, uint32_t away_ticks,
+                                              bool paused, bool cpu_low, bool connected,
+                                              bool notes_waiting, bool nap_now, bool battery_guard)
+{
+    if (battery_guard && paused && cpu_low && !notes_waiting) {
+        return true;
+    }
+    return muse_wifi_nap_want(s, now, away_ticks, paused, cpu_low, connected, notes_waiting, nap_now);
 }
 
 #ifdef __cplusplus
