@@ -24,16 +24,18 @@ extern "C" {
 #endif
 
 /*
- * The boot splash (Glint, StickS3 v6): the first thing the display
- * shows once it is up — big type, nothing else — while the face and
- * the session come up behind it.
+ * The boot splash (Glint, StickS3 v6): a transparent overlay, so the
+ * first thing the display shows once it is up is the avatar's face —
+ * the same face as the home screen, in its waking pose — while the
+ * session comes up behind it. The splash adds only a semi-opaque
+ * caption band along the bottom of the screen.
  *
  * Two variants, picked from the power reading at build time
  * (muse_power_charging_screen):
- *   - waking: "MUSE" over "WAKING UP";
- *   - charging: a big percentage over "CHARGING", for a boot on USB
- *     power with the battery under 20 %. Its percentage updates on
- *     every tick while it shows.
+ *   - waking: the face, with "WAKING UP" in the band;
+ *   - charging: the face, with a big percentage over "CHARGING" in
+ *     the band, for a boot on USB power with the battery under 20 %.
+ *     Its percentage updates on every tick while it shows.
  *
  * Honest limits: there is no pre-boot charging screen here. Code
  * cannot draw before the display is up, and a board with charge dark
