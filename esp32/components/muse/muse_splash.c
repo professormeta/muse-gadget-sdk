@@ -105,7 +105,7 @@ bool muse_splash_tick(void)
     if (s_charging) {
         muse_power_t p = muse_state_power();
         if (p.battery_pct >= 0 && p.battery_pct != s_shown_pct) {
-            char pct[8];
+            char pct[16];
             snprintf(pct, sizeof(pct), "%d%%", p.battery_pct);
             lv_label_set_text(s_big, pct);
             s_shown_pct = p.battery_pct;
