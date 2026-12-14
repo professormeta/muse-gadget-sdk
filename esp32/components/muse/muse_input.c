@@ -77,6 +77,7 @@
 #include "muse_home.h"
 #endif
 #include "muse_menu.h"
+#include "muse_menu_wifi.h"
 #include "muse_power.h"
 #if CONFIG_MUSE_MIRROR
 #include "muse_mirror.h"
@@ -647,6 +648,7 @@ typedef struct {
     int64_t at_us;
 } menu_press_t;
 static menu_press_t s_menu_aux, s_menu_talk;
+static muse_chord_t s_chord;   /* both buttons together, while the picker times presses */
 
 static void menu_press_start(menu_press_t *p)
 {
@@ -655,22 +657,24 @@ static void menu_press_start(menu_press_t *p)
     p->at_us = esp_timer_get_time();
 }
 
-static void menu_press_poll(menu_press_t *p, muse_menu_key_t hold)
+static void menu_press_poll(menu_press_t *p, muse_menu_key_t hold, int btn)
 {
     if (p->active && !p->held && esp_timer_get_time() - p->at_us >= MENU_HOLD_US) {
         p->held = true;
+        muse_chord_hold(&s_chord, btn);   /* a hold gone: no chord with this press */
         muse_state_poke();
         muse_menu_key(hold);
     }
 }
 
-static void menu_press_end(menu_press_t *p, muse_menu_key_t tap, muse_menu_key_t hold)
+static void menu_press_end(menu_press_t *p, muse_menu_key_t tap, muse_menu_key_t hold, int btn)
 {
+    muse_chord_release(&s_chord, btn);   /* this press is up, chord or not */
     if (!p->active) {
         return;
     }
     /* Let go just past the hold, before a poll saw it: still a hold. */
-    menu_press_poll(p, hold);
+    menu_press_poll(p, hold, btn);
     p->active = false;
     if (!p->held) {
         muse_state_poke();
@@ -678,14 +682,37 @@ static void menu_press_end(menu_press_t *p, muse_menu_key_t tap, muse_menu_key_t
     }
 }
 
+/*
+ * A press where the picker times holds. Both buttons together is its
+ * spare gesture (muse_menu_wifi.h's chord: show the password, or hide
+ * it): a press landing while the other is still down, before either is
+ * a hold, is the two of them and neither of their own — both are marked
+ * held, so their releases are nothing and no character is stepped to or
+ * taken by the press that meant only to look.
+ */
+static void menu_press_begin(menu_press_t *me, menu_press_t *other, int btn)
+{
+    int64_t now = esp_timer_get_time();
+    if (muse_chord_press(&s_chord, btn, now)) {
+        me->active = true;
+        me->held = true;
+        me->at_us = now;
+        other->held = true;
+        muse_state_poke();
+        muse_menu_key(MUSE_MENU_CHORD);
+        return;
+    }
+    menu_press_start(me);
+}
+
 /* No touch: the aux button opens the menu and steps down it; any press wakes. */
 static void menu_button(bool pressed, bool edge)
 {
     if (s_menu_aux.active) {
         if (edge && !pressed) {
-            menu_press_end(&s_menu_aux, MUSE_MENU_DOWN, MUSE_MENU_DOWN_HOLD);
+            menu_press_end(&s_menu_aux, MUSE_MENU_DOWN, MUSE_MENU_DOWN_HOLD, 0);
         } else if (pressed) {
-            menu_press_poll(&s_menu_aux, MUSE_MENU_DOWN_HOLD);
+            menu_press_poll(&s_menu_aux, MUSE_MENU_DOWN_HOLD, 0);
         }
         return;
     }
@@ -697,7 +724,7 @@ static void menu_button(bool pressed, bool edge)
     } else if (!s_talk_down && !NOTE_TOGGLED()) {
         muse_state_poke();
         if (muse_menu_wants_holds()) {
-            menu_press_start(&s_menu_aux);
+            menu_press_begin(&s_menu_aux, &s_menu_talk, 0);
         } else {
             muse_menu_key(MUSE_MENU_DOWN);
         }
@@ -855,7 +882,7 @@ static void talk_input(unsigned ev)
      * can land just before the next press; keep them ordered. */
     bool released = ev & MUSE_BTN_TALK_RELEASE;
     if ((talk_down || swallow) && released) {
-        menu_press_end(&s_menu_talk, MUSE_MENU_SELECT, MUSE_MENU_SELECT_HOLD);
+        menu_press_end(&s_menu_talk, MUSE_MENU_SELECT, MUSE_MENU_SELECT_HOLD, 1);
         if (talk_down) {
             post(MUSE_PTT_UP, false);
         }
@@ -893,7 +920,7 @@ static void talk_input(unsigned ev)
         } else if (muse_menu_is_open()) {
             muse_state_poke();
             if (!muse_board->keyboard) {
-                if (muse_menu_wants_holds()) menu_press_start(&s_menu_talk);
+                if (muse_menu_wants_holds()) menu_press_begin(&s_menu_talk, &s_menu_aux, 1);
                 else muse_menu_key(MUSE_MENU_SELECT);
             }
             swallow = true;
@@ -906,7 +933,7 @@ static void talk_input(unsigned ev)
         }
     }
     if ((talk_down || swallow) && released) {
-        menu_press_end(&s_menu_talk, MUSE_MENU_SELECT, MUSE_MENU_SELECT_HOLD);
+        menu_press_end(&s_menu_talk, MUSE_MENU_SELECT, MUSE_MENU_SELECT_HOLD, 1);
         if (talk_down) {
             post(MUSE_PTT_UP, false);
         }
@@ -1496,7 +1523,7 @@ static unsigned talk_key_filter(unsigned ev)
             set_asleep(false, muse_board->talk_button);
         } else if (muse_menu_is_open()) {
             if (!muse_board->keyboard) {
-                if (muse_menu_wants_holds()) menu_press_start(&s_menu_talk);
+                if (muse_menu_wants_holds()) menu_press_begin(&s_menu_talk, &s_menu_aux, 1);
                 else muse_menu_key(MUSE_MENU_SELECT);
             }
         } else if (muse_state_mode(NULL) == MUSE_MODE_IDLE) {
@@ -1504,7 +1531,7 @@ static unsigned talk_key_filter(unsigned ev)
         }
     }
     if (ev & MUSE_BTN_TALK_RELEASE) {
-        menu_press_end(&s_menu_talk, MUSE_MENU_SELECT, MUSE_MENU_SELECT_HOLD);
+        menu_press_end(&s_menu_talk, MUSE_MENU_SELECT, MUSE_MENU_SELECT_HOLD, 1);
         s_talk_released_us = esp_timer_get_time();   /* after this event's press */
     }
     return ev & ~(MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_RELEASE);
@@ -1908,7 +1935,7 @@ static void input_task(void *arg)
 
         /* The talk key reports edges only, so its menu hold is timed here
          * (the aux button is polled with its state, in menu_button). */
-        menu_press_poll(&s_menu_talk, MUSE_MENU_SELECT_HOLD);
+        menu_press_poll(&s_menu_talk, MUSE_MENU_SELECT_HOLD, 1);
         muse_wdt_feed(MUSE_WDT_MUSE_INPUT);   /* the gadget watchdog (muse_wdt.h) */
         if (s_power_off_armed && (int32_t)(xTaskGetTickCount() - s_power_off_at) >= 0) {
             s_power_off_armed = false;

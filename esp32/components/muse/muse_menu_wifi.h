@@ -27,8 +27,11 @@
  * next group of characters) and the other takes the character showing
  * (a hold finishes). Four short groups rather than one wheel of ninety:
  * the furthest character is twenty-five taps away, and a group is a hold
- * away. Nothing here ever logs, and the buffer is wiped by
- * muse_picker_wipe() on every way out that isn't the join itself.
+ * away. Pressing both buttons together is the one spare gesture: it
+ * shows the password as it is typed, or hides it again, without leaving
+ * the wheel or losing a character. Nothing here ever logs, and the
+ * buffer is wiped by muse_picker_wipe() on every way out that isn't the
+ * join itself.
  */
 
 #include <stdbool.h>
@@ -58,6 +61,7 @@ typedef struct {
     int group;
     int idx;            /* the character showing, within its group */
     bool reveal_last;   /* the character just taken, until the UI's moment passes */
+    bool show_plain;    /* the whole of it in clear, while typing, where asked */
 } muse_picker_t;
 
 /* Wiped so the compiler may not decide the store was dead. */
@@ -69,6 +73,7 @@ static inline void muse_picker_wipe(muse_picker_t *p)
     }
     p->len = 0;
     p->reveal_last = false;
+    p->show_plain = false;   /* never left showing by an earlier look */
 }
 
 static inline void muse_picker_init(muse_picker_t *p)
@@ -136,6 +141,18 @@ static inline bool muse_picker_backspace(muse_picker_t *p)
     return true;
 }
 
+/*
+ * Seeing what you have typed, without leaving the wheel: both buttons
+ * together (the chord, below) flips this, and the mask then shows the
+ * whole password as it grows, until it is flipped back. Masked at the
+ * start — init and every wipe clear it — so a password is only ever in
+ * clear while the person is standing there asking to see it.
+ */
+static inline void muse_picker_toggle_plain(muse_picker_t *p)
+{
+    p->show_plain = !p->show_plain;
+}
+
 /* Long enough to be a Wi-Fi password at all. An empty or short one is
  * refused on the screen, where it can be fixed, rather than saved and
  * failed against the access point twenty seconds later. */
@@ -176,6 +193,65 @@ static inline void muse_picker_mask(const muse_picker_t *p, char *out, size_t ca
     }
     memcpy(out, from, n);
     out[n] = '\0';
+}
+
+/* ---- two buttons at once: the chord ---- */
+
+/*
+ * The picker's four gestures (step, group, take, done) use every tap and
+ * hold two buttons have, so show/hide is a chord: both buttons pressed
+ * together. A second press landing while the first is still down —
+ * within a quarter of a second of it, and before either press has
+ * become a hold — is the two of them, not a quick one-two: stepping
+ * through the wheel and taking a character are press-release-press,
+ * which never overlaps, and a press begun after the other has become a
+ * hold (a group change, say) is its own, so holding one button and
+ * tapping the other still works. Once a chord has fired, both presses
+ * are spent — the input layer marks them held, so neither takes its
+ * character or its group on the way out — and no second chord lands
+ * until both buttons have come up.
+ */
+#define MUSE_CHORD_WINDOW_US 250000
+
+typedef struct {
+    int64_t down_us[2];   /* when each press began, 0 with it up; 0 is aux, 1 is talk */
+    bool held[2];         /* that press's hold has already gone */
+    bool spent;           /* a chord fired; both must come up before another */
+} muse_chord_t;
+
+/* A press beginning. True when it completes a chord. */
+static inline bool muse_chord_press(muse_chord_t *c, int btn, int64_t now_us)
+{
+    btn = btn ? 1 : 0;
+    c->down_us[btn] = now_us;
+    c->held[btn] = false;
+    int other = btn ^ 1;
+    if (c->spent || !c->down_us[other] || c->held[other]) {
+        return false;
+    }
+    int64_t gap = now_us - c->down_us[other];
+    if (gap < 0 || gap > MUSE_CHORD_WINDOW_US) {
+        return false;
+    }
+    c->spent = true;
+    return true;
+}
+
+/* A press's hold going: a press after this is its own, never a chord. */
+static inline void muse_chord_hold(muse_chord_t *c, int btn)
+{
+    c->held[btn ? 1 : 0] = true;
+}
+
+/* A press ending, chord or not. */
+static inline void muse_chord_release(muse_chord_t *c, int btn)
+{
+    btn = btn ? 1 : 0;
+    c->down_us[btn] = 0;
+    c->held[btn] = false;
+    if (!c->down_us[0] && !c->down_us[1]) {
+        c->spent = false;
+    }
 }
 
 /* ---- the lists ---- */

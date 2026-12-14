@@ -15,11 +15,12 @@
 """The button menu's Networks pages, the thinking half
 (components/muse/muse_menu_wifi.h): a two-button password picker (one
 button steps a wheel of four character groups, a hold changes group, the
-other takes the character), the lists' stepping and window, a network
-name cut to a row without mangling it, eight saved networks and no silent
-ninth, and watching a join to joined, failed or timed out — a stale
-connection never counted, a fall-back to a saved network read as the
-failure it is. The passwords here are made up for the tests."""
+other takes the character, both together show or hide what has been
+typed), the lists' stepping and window, a network name cut to a row
+without mangling it, eight saved networks and no silent ninth, and
+watching a join to joined, failed or timed out — a stale connection
+never counted, a fall-back to a saved network read as the failure it
+is. The passwords here are made up for the tests."""
 
 import os
 import subprocess
@@ -192,6 +193,75 @@ static int mask(void)
     return bad;
 }
 
+static int plain(void)
+{
+    muse_picker_t p;
+    char out[80];
+    muse_picker_init(&p);
+    bad += p.show_plain;                  /* masked as it starts */
+    type(&p, "Fox-2026");
+    muse_picker_toggle_plain(&p);         /* both buttons together: see it */
+    bad += !p.show_plain;
+    muse_picker_mask(&p, out, sizeof(out), 16, p.show_plain);
+    bad += strcmp(out, "Fox-2026") != 0;
+    type(&p, "!");                        /* and it grows in clear as you type */
+    muse_picker_mask(&p, out, sizeof(out), 16, p.show_plain);
+    bad += strcmp(out, "Fox-2026!") != 0;
+    muse_picker_toggle_plain(&p);         /* and hides again, nothing lost */
+    bad += p.show_plain || strcmp(p.buf, "Fox-2026!") != 0 || p.len != 9;
+    muse_picker_mask(&p, out, sizeof(out), 16, p.show_plain);
+    bad += strcmp(out, "********!") != 0;
+    muse_picker_toggle_plain(&p);
+    muse_picker_wipe(&p);                 /* a wipe never leaves it showing */
+    bad += p.show_plain;
+    muse_picker_init(&p);
+    bad += p.show_plain;                  /* nor does a fresh start */
+    return bad;
+}
+
+static int chord(void)
+{
+    muse_chord_t c = { 0 };
+    /* One button alone is never a chord, however long it is held. */
+    bad += muse_chord_press(&c, 0, 1000000);
+    muse_chord_hold(&c, 0);
+    bad += muse_chord_press(&c, 1, 2000000);   /* the other, long after: its own */
+    muse_chord_release(&c, 1);
+    muse_chord_release(&c, 0);
+    /* Both together: the second landing within the window, neither held. */
+    bad += muse_chord_press(&c, 0, 3000000);
+    bad += !muse_chord_press(&c, 1, 3100000);
+    /* Spent until both are up: no second chord from the same overlap. */
+    muse_chord_release(&c, 1);
+    bad += muse_chord_press(&c, 1, 3150000);
+    muse_chord_release(&c, 1);
+    muse_chord_release(&c, 0);
+    /* Together the other way round chords too. */
+    bad += muse_chord_press(&c, 1, 4000000);
+    bad += !muse_chord_press(&c, 0, 4249999);
+    muse_chord_release(&c, 0);
+    muse_chord_release(&c, 1);
+    /* Just past the window is a quick one-two, not a chord: stepping and
+     * taking a character stay press-release-press, which never overlaps,
+     * and this is the overlap that came too late to be together. */
+    bad += muse_chord_press(&c, 0, 5000000);
+    bad += muse_chord_press(&c, 1, 5000000 + MUSE_CHORD_WINDOW_US + 1);
+    muse_chord_release(&c, 0);
+    muse_chord_release(&c, 1);
+    /* Holding one and tapping the other is no chord either. */
+    bad += muse_chord_press(&c, 0, 6000000);
+    muse_chord_hold(&c, 0);
+    bad += muse_chord_press(&c, 1, 6100000);
+    muse_chord_release(&c, 1);
+    muse_chord_release(&c, 0);
+    /* And after all that, a clean chord still lands. */
+    bad += muse_chord_press(&c, 0, 7000000);
+    bad += !muse_chord_press(&c, 1, 7000100);
+    muse_chord_release(&c, 0);
+    muse_chord_release(&c, 1);
+    return bad;
+}
+
 static int lists(void)
 {
     bad += muse_net_step(0, 5, 1) != 1 || muse_net_step(4, 5, 1) != 0;
@@ -303,7 +373,8 @@ int main(int argc, char **argv)
     static const struct { const char *name; int (*run)(void); } cases[] = {
         { "groups", groups }, { "wraparound", wraparound }, { "typing", typing },
         { "backspace", backspace }, { "lengths", lengths }, { "wipe", wipe },
-        { "mask", mask }, { "lists", lists }, { "full", full }, { "trunc", trunc_case },
+        { "mask", mask }, { "plain", plain }, { "chord", chord },
+        { "lists", lists }, { "full", full }, { "trunc", trunc_case },
         { "join_joined", join_joined }, { "join_failed", join_failed },
         { "join_timeout", join_timeout },
     };
@@ -363,6 +434,12 @@ class MenuWifi(unittest.TestCase):
 
     def test_mask_stars_last_character_and_plain(self) -> None:
         self.case("mask")
+
+    def test_show_plain_while_typing(self) -> None:
+        self.case("plain")
+
+    def test_chord_both_buttons_together(self) -> None:
+        self.case("chord")
 
     def test_list_stepping_and_window(self) -> None:
         self.case("lists")

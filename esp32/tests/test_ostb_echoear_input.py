@@ -81,8 +81,10 @@ static void muse_menu_key(int key) { (void)key; }
 static bool muse_menu_wants_holds(void) { return false; }
 typedef struct { bool active; } menu_press_t;
 static menu_press_t s_menu_talk;
+static menu_press_t s_menu_aux;
 static void menu_press_start(menu_press_t *p) { p->active = true; }
-static void menu_press_end(menu_press_t *p, int tap, int hold) { (void)tap; (void)hold; p->active = false; }
+static void menu_press_begin(menu_press_t *p, menu_press_t *other, int btn) { (void)other; (void)btn; menu_press_start(p); }
+static void menu_press_end(menu_press_t *p, int tap, int hold, int btn) { (void)tap; (void)hold; (void)btn; p->active = false; }
 static void set_asleep(bool sleep, const char *why) { (void)sleep; (void)why; }
 static void post(int type, bool wake) { (void)wake; if (type==MUSE_PTT_DOWN) down++; else up++; }
 static bool s_touch_talk_down;

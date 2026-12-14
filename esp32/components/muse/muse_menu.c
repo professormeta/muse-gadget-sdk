@@ -891,7 +891,7 @@ static void net_refresh_picker(void)
         set_text(side ? s_pick_next : s_pick_prev, buf);
     }
     char mask[MUSE_PICKER_MAX + 4];
-    muse_picker_mask(&s_picker, mask, sizeof(mask), s_net_cells, false);
+    muse_picker_mask(&s_picker, mask, sizeof(mask), s_net_cells, s_picker.show_plain);
     snprintf(buf, sizeof(buf), s_picker.len ? "%s  (%d)" : "%s", mask, s_picker.len);
     set_text(s_pick_mask, s_picker.len ? buf : muse_lang_menu("password"));
 }
@@ -1131,6 +1131,9 @@ static void net_handle(muse_menu_key_t key)
             if (muse_picker_add(&s_picker)) {
                 s_reveal_until = s_now + 2.0f;
             }
+            break;
+        case MUSE_MENU_CHORD:
+            muse_picker_toggle_plain(&s_picker);   /* see it as you type, or hide it again */
             break;
         case MUSE_MENU_SELECT_HOLD:
         case MUSE_MENU_BACK:
@@ -1690,7 +1693,7 @@ void muse_menu_build(lv_obj_t *parent, int w, int h)
     if (muse_board->keyboard) {
         strlcpy(help, muse_lang_menu("Arrows step, <> group\nEnter adds, Esc done"), sizeof(help));
     } else {
-        snprintf(help, sizeof(help), muse_lang_menu("Hold %s: group\nHold %s: done"),
+        snprintf(help, sizeof(help), muse_lang_menu("Hold %s: group\nHold %s: done\nBoth at once: show/hide"),
                  muse_board->aux_button ? muse_board->aux_button : "aux",
                  muse_board->talk_button ? muse_board->talk_button : "talk");
     }

@@ -39,6 +39,7 @@ typedef enum {
     MUSE_MENU_BACK,     /* open from the face, otherwise back/cancel */
     MUSE_MENU_DOWN_HOLD,   /* aux held, where a page asked for holds (below) */
     MUSE_MENU_SELECT_HOLD, /* talk held, likewise */
+    MUSE_MENU_CHORD,       /* both buttons together, likewise: the picker's show/hide */
 } muse_menu_key_t;
 
 /* Safe from any task. */
