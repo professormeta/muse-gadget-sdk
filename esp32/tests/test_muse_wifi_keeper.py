@@ -112,6 +112,8 @@ static bool app_wifi_nap(void) {
     wifi_mgr_disconnect(); return true;
 }
 static bool muse_state_asleep(void) { return false; }
+enum { MUSE_BOOT_STAGE_NONE, MUSE_BOOT_STAGE_JOIN_STARTED, MUSE_BOOT_STAGE_WIFI_JOINED, MUSE_BOOT_STAGE_SESSION_UP };
+static void muse_boot_progress_reach(int stage) { (void)stage; }   /* the boot-progress marker (muse_restart.h): not this harness's subject */
 static int64_t esp_timer_get_time(void) { return (at + 10LL) * 1000000; }
 static app_wifi_join_t app_wifi_join_saved(int timeout, bool first) {
     (void)timeout; (void)first;

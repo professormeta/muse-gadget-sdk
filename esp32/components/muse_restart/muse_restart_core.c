@@ -38,6 +38,26 @@ void muse_restart_mark_clear(muse_restart_mark_t *m)
     m->check = 0;
 }
 
+void muse_boot_progress_write(muse_boot_progress_t *p, uint32_t stage)
+{
+    p->magic = MUSE_BOOT_PROGRESS_MAGIC;
+    p->stage = stage;
+    p->check = ~(p->magic ^ p->stage);
+}
+
+bool muse_boot_progress_valid(const muse_boot_progress_t *p)
+{
+    return p->magic == MUSE_BOOT_PROGRESS_MAGIC && p->stage < MUSE_BOOT_STAGE_COUNT &&
+           p->check == ~(p->magic ^ p->stage);
+}
+
+const char *muse_boot_stage_name(uint32_t stage)
+{
+    static const char *const names[] = { "nothing recorded", "joining Wi-Fi", "Wi-Fi joined", "session up" };
+    _Static_assert(sizeof(names) / sizeof(names[0]) == MUSE_BOOT_STAGE_COUNT, "a name for every stage");
+    return stage < MUSE_BOOT_STAGE_COUNT ? names[stage] : "unknown stage";
+}
+
 int muse_restart_fail_reason(const muse_restart_mark_t *m)
 {
     if (m->magic != MUSE_RESTART_FAIL_MAGIC || m->core >= 8 || m->check != ~(m->magic ^ m->why ^ m->core) ||

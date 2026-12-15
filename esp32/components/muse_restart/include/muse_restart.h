@@ -97,6 +97,42 @@ bool muse_restart_mark_valid(const muse_restart_mark_t *m);
 void muse_restart_mark_clear(muse_restart_mark_t *m);
 
 /*
+ * Boot progress: how far a boot got before it ended, kept in RTC memory like
+ * the markers above (every reset but a power loss keeps it; checked against
+ * its complement, so a power-on's leftovers never pass). The stages are the
+ * ones a hung boot is diagnosed by — a boot that froze joining Wi-Fi says so,
+ * instead of leaving only "task watchdog" behind (the StickS3's 2-hour hang,
+ * Dec 15 2026: frozen on "Connecting" with dead buttons, nothing recorded
+ * about where it stopped). muse_restart_log_boot() takes the previous boot's
+ * stage before anything this boot can set one, and logs it beside the boot
+ * and crash lines when the boot never reached the session.
+ */
+typedef enum {
+    MUSE_BOOT_STAGE_NONE = 0,       /* nothing recorded (a power-on's leftovers, or a boot that ended first) */
+    MUSE_BOOT_STAGE_JOIN_STARTED,  /* the keeper began joining a saved network */
+    MUSE_BOOT_STAGE_WIFI_JOINED,   /* an IP address landed */
+    MUSE_BOOT_STAGE_SESSION_UP,    /* the Muse (Noise) session is established */
+    MUSE_BOOT_STAGE_COUNT,
+} muse_boot_stage_t;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t stage;   /* muse_boot_stage_t, the furthest stage reached */
+    uint32_t check;   /* ~(magic ^ stage) */
+} muse_boot_progress_t;
+
+#define MUSE_BOOT_PROGRESS_MAGIC 0x42505247u   /* "BPRG" */
+
+void muse_boot_progress_write(muse_boot_progress_t *p, uint32_t stage);
+bool muse_boot_progress_valid(const muse_boot_progress_t *p);
+const char *muse_boot_stage_name(uint32_t stage);
+
+/* This boot reached a stage (monotonic: a later, lower call changes nothing). */
+void muse_boot_progress_reach(muse_boot_stage_t stage);
+/* The previous boot's furthest stage, as taken by muse_restart_log_boot(). */
+muse_boot_stage_t muse_boot_progress_previous(void);
+
+/*
  * The other marker: a restart out of a failure on the S31, where
  * esp_restart_noos() (a panic's restart, a plain esp_restart()) comes back as
  * an RTC watchdog reset 1 s later too (raw 0x10), so a panic reads as

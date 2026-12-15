@@ -818,6 +818,7 @@ static void keeper_task(void *arg) {
                 } else {
                     ESP_LOGI(TAG, "looking for a saved wifi network");
                 }
+                muse_boot_progress_reach(MUSE_BOOT_STAGE_JOIN_STARTED);   /* a freeze here is next boot's diagnosis */
                 r = app_wifi_join_saved(CONNECT_TIMEOUT_MS, first);
                 s_joining = false;
             }
@@ -938,6 +939,7 @@ static void safe_wifi_task(void *arg) {
         if (esp_timer_get_time() < next_try) {
             continue;
         }
+        muse_boot_progress_reach(MUSE_BOOT_STAGE_JOIN_STARTED);
         app_wifi_join_t r = app_wifi_join_saved(CONNECT_TIMEOUT_MS, false);
         if (r == APP_WIFI_JOINED) {
             ESP_LOGI(TAG, "SAFE mode: Wi-Fi back");

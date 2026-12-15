@@ -34,6 +34,7 @@
 #include "freertos/timers.h"
 
 #include "link_events.h"
+#include "muse_restart.h"
 
 static const char *TAG = "link.wifi";
 
@@ -421,6 +422,7 @@ static void event_handler(void *arg, esp_event_base_t base,
         atomic_store(&s_got_ip_us, esp_timer_get_time());
         if (!s_has_ip) {
             s_has_ip = true;
+            muse_boot_progress_reach(MUSE_BOOT_STAGE_WIFI_JOINED);   /* the boot got this far (muse_restart.h) */
             if (s_ip_lost_us) {
                 link_events_record(LINK_EVENT_WIFI_UP, "got IP after %llus without Wi-Fi",
                                    (unsigned long long)((esp_timer_get_time() - s_ip_lost_us) / 1000000));

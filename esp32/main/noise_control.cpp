@@ -21,6 +21,7 @@
 #endif
 #include "stack_monitor.h"
 #include "muse_wdt.h"
+#include "muse_restart.h"
 #include "muse_stack.h"
 #include "noise_upgrade.h"
 #include "muse_server_hosts.h"
@@ -3632,6 +3633,7 @@ static session_result_t run_session(stack_monitor_t *stack) {
     session_result_t closed_result = SESSION_FAILED;
     auto announce_session_up = [&]() {
         announced = true;
+        muse_boot_progress_reach(MUSE_BOOT_STAGE_SESSION_UP);   /* the boot made it (muse_restart.h) */
         s_connected = true;
         notify_status("ws_connected");
         session_up_us = esp_timer_get_time();

@@ -100,6 +100,8 @@ static esp_err_t esp_wifi_connect(void) { s_connects++; return ESP_OK; }
 static int64_t esp_timer_get_time(void) { return 1000000; }
 enum { LINK_EVENT_WIFI_DOWN, LINK_EVENT_WIFI_UP };
 static void link_events_record(int ev, const char *fmt, ...) { (void)ev; (void)fmt; }
+enum { MUSE_BOOT_STAGE_NONE, MUSE_BOOT_STAGE_JOIN_STARTED, MUSE_BOOT_STAGE_WIFI_JOINED, MUSE_BOOT_STAGE_SESSION_UP };
+static void muse_boot_progress_reach(int stage) { (void)stage; }   /* the boot-progress marker (muse_restart.h): not this harness's subject */
 typedef int EventGroupHandle_t;
 static EventGroupHandle_t s_events;
 #define BIT_CONNECTED 1

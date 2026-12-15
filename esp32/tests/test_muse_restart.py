@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Intentional restarts vs real watchdog resets (components/muse_restart).
+"""Intentional restarts vs real watchdog resets, and the boot-progress
+marker (components/muse_restart).
 
 On the ESP32-S31 an esp_restart() can come back as ESP_RST_WDT (its own RTC
 watchdog completes it). The marker muse_restart() leaves in RTC memory makes
@@ -59,6 +60,24 @@ int main(void)
         }
         printf("\n");
     }
+    /* boot progress (muse_restart.h): a power-on's leftovers never pass, a
+     * written stage round-trips, a flipped bit fails, every stage has a name */
+    muse_boot_progress_t p;
+    memset(&p, 0xA5, sizeof(p));
+    printf("prog_garbage %d\n", muse_boot_progress_valid(&p));
+    memset(&p, 0, sizeof(p));
+    printf("prog_zero %d\n", muse_boot_progress_valid(&p));
+    muse_boot_progress_write(&p, MUSE_BOOT_STAGE_JOIN_STARTED);
+    printf("prog_join %d stage %u\n", muse_boot_progress_valid(&p), (unsigned)p.stage);
+    muse_boot_progress_write(&p, MUSE_BOOT_STAGE_SESSION_UP);
+    printf("prog_session %d stage %u\n", muse_boot_progress_valid(&p), (unsigned)p.stage);
+    p.stage ^= 1;
+    printf("prog_flipped %d\n", muse_boot_progress_valid(&p));
+    muse_boot_progress_write(&p, MUSE_BOOT_STAGE_COUNT);
+    printf("prog_overrun %d\n", muse_boot_progress_valid(&p));
+    printf("prog_names %s|%s|%s|%s\n", muse_boot_stage_name(MUSE_BOOT_STAGE_NONE),
+           muse_boot_stage_name(MUSE_BOOT_STAGE_JOIN_STARTED), muse_boot_stage_name(MUSE_BOOT_STAGE_WIFI_JOINED),
+           muse_boot_stage_name(MUSE_BOOT_STAGE_SESSION_UP));
     /* failure marker */
     memset(&m, 0xA5, sizeof(m));
     printf("fail_garbage %d\n", muse_restart_fail_reason(&m));
@@ -111,6 +130,16 @@ class MuseRestartCoreTest(unittest.TestCase):
         self.assertEqual(self.out["set_valid"], "1 why 2 core 1")
         self.assertEqual(self.out["flipped_valid"], "0")
         self.assertEqual(self.out["cleared_valid"], "0")
+
+    def test_boot_progress(self) -> None:
+        self.assertEqual(self.out["prog_garbage"], "0")
+        self.assertEqual(self.out["prog_zero"], "0")
+        self.assertEqual(self.out["prog_join"], "1 stage 1")
+        self.assertEqual(self.out["prog_session"], "1 stage 3")
+        self.assertEqual(self.out["prog_flipped"], "0")
+        self.assertEqual(self.out["prog_overrun"], "0")   # a stage past the enum never passes
+        self.assertEqual(self.out["prog_names"],
+                         "nothing recorded|joining Wi-Fi|Wi-Fi joined|session up")
 
     def test_reason_with_and_without_marker(self) -> None:
         plain = list(map(int, self.out["effective0"].split()))

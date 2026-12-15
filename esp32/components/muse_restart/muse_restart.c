@@ -46,6 +46,36 @@ static const char *TAG = "muse_restart";
 
 static MUSE_RETAINED_ATTR muse_restart_mark_t s_mark;
 static MUSE_RETAINED_ATTR muse_restart_mark_t s_fail;   /* a restart out of a failure (S31) */
+static MUSE_RETAINED_ATTR muse_boot_progress_t s_progress;   /* how far each boot got (muse_restart.h) */
+
+/* The previous boot's stage, taken by muse_restart_log_boot() before this
+ * boot could set one of its own; MUSE_BOOT_STAGE_COUNT until taken. */
+static uint32_t s_prev_stage = MUSE_BOOT_STAGE_COUNT;
+
+void muse_boot_progress_reach(muse_boot_stage_t stage)
+{
+    if (stage == MUSE_BOOT_STAGE_NONE || stage >= MUSE_BOOT_STAGE_COUNT) {
+        return;
+    }
+    if (muse_boot_progress_valid(&s_progress) && s_progress.stage >= (uint32_t)stage) {
+        return;   /* monotonic: a rejoin doesn't move the marker back */
+    }
+    muse_boot_progress_write(&s_progress, (uint32_t)stage);
+}
+
+muse_boot_stage_t muse_boot_progress_previous(void)
+{
+    return s_prev_stage < MUSE_BOOT_STAGE_COUNT ? (muse_boot_stage_t)s_prev_stage : MUSE_BOOT_STAGE_NONE;
+}
+
+static void progress_take(void)
+{
+    if (s_prev_stage != MUSE_BOOT_STAGE_COUNT) {
+        return;
+    }
+    s_prev_stage = muse_boot_progress_valid(&s_progress) ? s_progress.stage : MUSE_BOOT_STAGE_NONE;
+    muse_boot_progress_write(&s_progress, MUSE_BOOT_STAGE_NONE);   /* this boot starts over */
+}
 
 /* Read once: the marker is taken (and cleared) by the first look at this boot's reason. */
 static bool s_read, s_marked;
@@ -140,6 +170,12 @@ static void log_boot_now(void *arg)
     if (muse_crashrec_this_boot(crash, sizeof(crash))) {
         ESP_LOGW(s_log_tag, "crash: %s", crash);   /* what the restart came out of */
     }
+    muse_boot_stage_t prev = muse_boot_progress_previous();
+    if (prev != MUSE_BOOT_STAGE_NONE && prev != MUSE_BOOT_STAGE_SESSION_UP) {
+        /* The boot before this one ended early: where it stopped is the
+         * diagnosis (a freeze on "Connecting" is JOIN_STARTED, forever). */
+        ESP_LOGW(s_log_tag, "last boot stopped at: %s (never reached the session)", muse_boot_stage_name(prev));
+    }
 #if CONFIG_IDF_TARGET_ESP32S31
     muse_faultlog_report(s_log_tag);   /* after a panic: when, where, and the flash operations around it */
 #endif
@@ -147,6 +183,7 @@ static void log_boot_now(void *arg)
 
 void muse_restart_log_boot(const char *tag)
 {
+    progress_take();   /* the last boot's stage, before this boot sets its own */
     muse_crashrec_boot();
 #if CONFIG_IDF_TARGET_ESP32S31
     muse_faultlog_init();
