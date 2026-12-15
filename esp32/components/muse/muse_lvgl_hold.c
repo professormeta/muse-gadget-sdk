@@ -17,6 +17,7 @@
 #include "muse_lvgl_hold.h"
 
 #include "esp_log.h"
+#include "muse_wdt.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
@@ -92,6 +93,17 @@ bool muse_lvgl_hold(muse_lvgl_holder_t who, bool hold)
     s_holders = hold ? s_holders | (unsigned)who : s_holders & ~(unsigned)who;
     if (s_holders && !s_stopped) {
         s_stopped = pause_bounded();   /* also retries one given up earlier */
+        if (s_stopped) {
+            /* The worker is parked until the resume: it runs no frame tick,
+             * so the UI's watchdog user (fed from the tick, muse_wdt.h) comes
+             * off here — a sleeping stick must not panic for a stopped screen.
+             * The first tick after the resume feeds again, which re-adds it.
+             * A given-up pause leaves the worker running and the user on: a
+             * worker that cannot even acknowledge a pause is exactly what the
+             * watchdog is for. Boards without the adapter never stop the
+             * worker this way (pause_bounded returns false there). */
+            muse_wdt_remove(MUSE_WDT_MUSE_UI);
+        }
     } else if (!s_holders && s_stopped) {
 #if MUSE_LVGL_ADAPTER
         esp_lv_adapter_resume();

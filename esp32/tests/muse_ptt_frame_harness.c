@@ -44,6 +44,7 @@ static void update_tileview_swipe(void) {}
 #endif
 static bool update_sleep(void) { return false; }
 static atomic_bool s_ask_shown;   /* the update card on show (muse_ui.c): cleared where a frame covers it */
+static atomic_uint s_frame_ticks;   /* muse_ui.c's frame counter: the tick counts and feeds the UI's watchdog user */
 static void passcode_rules_tick(void) {}     /* test_muse_passcode */
 static void passcode_screens_tick(void) {}
 static void muse_home_bench_tick(void) {}   /* the "Bench" mark */
@@ -99,5 +100,8 @@ int main(int argc,char **argv)
     source_level=0.9f; reply_waiting=false;
     frame_tick(NULL);
     assert(rendered.mode==MUSE_MODE_SPEAKING);
+    /* Every frame counted itself and fed the UI's watchdog user (muse_ui.c's
+     * heartbeat: five frame_tick calls above). */
+    assert(s_frame_ticks==5 && test_wdt_feeds[MUSE_WDT_MUSE_UI]==5);
     return 0;
 }

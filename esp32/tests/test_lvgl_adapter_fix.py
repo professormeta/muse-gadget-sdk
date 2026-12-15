@@ -85,20 +85,32 @@ HOLD_STUBS = {
                          "static inline SemaphoreHandle_t xSemaphoreCreateMutexStatic(StaticSemaphore_t *b) { (void)b; return &s_sem; }\n"
                          "static inline int xSemaphoreTake(SemaphoreHandle_t s, unsigned t) { (void)s; (void)t; return 1; }\n"
                          "static inline int xSemaphoreGive(SemaphoreHandle_t s) { (void)s; return 1; }\n",
+    # muse_lvgl_hold unwatches the UI's watchdog user when a pause lands
+    # (muse_wdt.h): the stub records which users were removed.
+    "muse_wdt.h": "#pragma once\n"
+                  "typedef enum { MUSE_WDT_BLE_HOST = 0, MUSE_WDT_MG_WORKER, MUSE_WDT_MUSE_INPUT, MUSE_WDT_LINK_SESSION,\n"
+                  "               MUSE_WDT_MUSE_VOICE, MUSE_WDT_MUSE_UI, MUSE_WDT_COUNT } muse_wdt_user_t;\n"
+                  "extern int wdt_removed_ui, wdt_removed_other;\n"
+                  "static inline void muse_wdt_remove(muse_wdt_user_t u) { if (u == MUSE_WDT_MUSE_UI) wdt_removed_ui++; else wdt_removed_other++; }\n",
 }
 ADAPTER_STUB = ("#pragma once\ntypedef int esp_err_t;\n#define ESP_OK 0\nextern int pauses, resumes, last_ms;\n"
                 "static inline esp_err_t esp_lv_adapter_pause(int ms) { pauses++; last_ms = ms; return ESP_OK; }\n"
                 "static inline esp_err_t esp_lv_adapter_resume(void) { resumes++; return ESP_OK; }\n")
+ADAPTER_STUB_FAILING = ("#pragma once\ntypedef int esp_err_t;\n#define ESP_OK 0\nextern int pauses, resumes, last_ms;\n"
+                        "static inline esp_err_t esp_lv_adapter_pause(int ms) { pauses++; last_ms = ms; return 1; }\n"
+                        "static inline esp_err_t esp_lv_adapter_resume(void) { resumes++; return ESP_OK; }\n")
 HOLD_MAIN = r"""
 #include <stdio.h>
 #include "muse_lvgl_hold.h"
 int pauses, resumes, last_ms;
+int wdt_removed_ui, wdt_removed_other;
 int main(void)
 {
     int held = muse_lvgl_hold(MUSE_LVGL_HOLD_VIDEO, true);
     int stopped = muse_lvgl_hold_stopped();
     int still = muse_lvgl_hold(MUSE_LVGL_HOLD_VIDEO, false);
-    printf("held %d stopped %d after %d pauses %d resumes %d ms %d\n", held, stopped, still, pauses, resumes, last_ms);
+    printf("held %d stopped %d after %d pauses %d resumes %d ms %d removed %d other %d\n",
+           held, stopped, still, pauses, resumes, last_ms, wdt_removed_ui, wdt_removed_other);
     return 0;
 }
 """
@@ -110,7 +122,7 @@ class LvglHoldWithoutTheAdapter(unittest.TestCase):
     the boards without it (the BOX-3, CoreS3, Core2, C6 2.06, JC3248W535, S3 LCD 7) are
     covered by their builds."""
 
-    def run_hold(self, adapter: bool) -> str:
+    def run_hold(self, adapter: bool, failing: bool = False) -> str:
         cc = os.environ.get("CC", "cc")
         with tempfile.TemporaryDirectory() as d:
             inc = Path(d) / "inc"
@@ -118,7 +130,7 @@ class LvglHoldWithoutTheAdapter(unittest.TestCase):
                 (inc / name).parent.mkdir(parents=True, exist_ok=True)
                 (inc / name).write_text(text)
             if adapter:
-                (inc / "esp_lv_adapter.h").write_text(ADAPTER_STUB)
+                (inc / "esp_lv_adapter.h").write_text(ADAPTER_STUB_FAILING if failing else ADAPTER_STUB)
             main = Path(d) / "main.c"
             main.write_text(HOLD_MAIN)
             exe = Path(d) / "hold"
@@ -129,7 +141,23 @@ class LvglHoldWithoutTheAdapter(unittest.TestCase):
 
     def test_with_the_adapter_unchanged(self) -> None:
         # a bounded pause (never the adapter's wait-forever -1), and the resume
-        self.assertRegex(self.run_hold(True), r"^held 1 stopped 1 after 0 pauses 1 resumes 1 ms [1-9][0-9]*$")
+        self.assertRegex(self.run_hold(True), r"^held 1 stopped 1 after 0 pauses 1 resumes 1 ms [1-9][0-9]* removed 1 other 0$")
+
+    def test_a_landed_pause_unwatches_the_ui(self) -> None:
+        # the frame tick stops with the worker, so its watchdog user comes off
+        # exactly once, when the pause is acknowledged — and no other user
+        out = self.run_hold(True)
+        self.assertIn("removed 1 other 0", out)
+
+    def test_a_given_up_pause_keeps_the_ui_watched(self) -> None:
+        # both pause tries fail: the worker keeps running (and feeding), the
+        # user stays on, and the release resumes nothing
+        self.assertRegex(self.run_hold(True, failing=True),
+                         r"^held 1 stopped 0 after 0 pauses 2 resumes 0 ms [1-9][0-9]* removed 0 other 0$")
+
+    def test_without_the_adapter_nothing_is_unwatched(self) -> None:
+        # no adapter: holders are counted, nothing pauses, the worker runs on
+        self.assertRegex(self.run_hold(False), r"^held 1 stopped 0 after 0 pauses 0 resumes 0 ms 0 removed 0 other 0$")
 
 
 if __name__ == "__main__":

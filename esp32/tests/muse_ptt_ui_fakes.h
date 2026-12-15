@@ -97,7 +97,7 @@ typedef struct { int unused; } muse_task_slot_t;
 #define MUSE_TASK_END() vTaskDelete(NULL)
 /* muse_wdt.h: no watchdog on the host. */
 typedef enum { MUSE_WDT_BLE_HOST, MUSE_WDT_MG_WORKER, MUSE_WDT_MUSE_INPUT, MUSE_WDT_LINK_SESSION,
-               MUSE_WDT_MUSE_VOICE, MUSE_WDT_COUNT } muse_wdt_user_t;
+               MUSE_WDT_MUSE_VOICE, MUSE_WDT_MUSE_UI, MUSE_WDT_COUNT } muse_wdt_user_t;
 /* Counted, so a test sees the voice task's feeds. */
 static int test_wdt_feeds[MUSE_WDT_COUNT] __attribute__((unused));
 /* test_wdt_jump set: the next feed ends the input task's loop there (one poll of input_task). */

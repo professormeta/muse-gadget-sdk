@@ -77,6 +77,7 @@ extern "C" {
 #if CONFIG_MUSE_ENABLED
 extern "C" {
 #include "muse_state.h"
+#include "muse_ui.h"
 }
 #endif
 }
@@ -2498,6 +2499,12 @@ extern "C" cJSON *noise_ctrl_device_health_json(bool for_bug_report) {
     cJSON *metrics = cJSON_CreateObject();
     cJSON_AddNumberToObject(metrics, "uptime_seconds",
                             esp_timer_get_time() / 1000000);
+#if CONFIG_MUSE_ENABLED
+    /* The LVGL worker's frame count (muse_ui.h): if it stalls across two
+     * health reads while the rest answers, the screen is frozen. It also
+     * stalls while the display is paused for sleep — a legitimate stop. */
+    cJSON_AddNumberToObject(metrics, "ui_frames", muse_ui_frame_count());
+#endif
     cJSON_AddNumberToObject(metrics, "heap_free_internal",
                             heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     cJSON_AddNumberToObject(metrics, "heap_free_psram",

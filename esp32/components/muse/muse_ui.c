@@ -16,6 +16,7 @@
 
 #include "muse_theme_lvgl.h"
 #include "muse_ui.h"
+#include "muse_wdt.h"   /* the UI worker's watchdog user, fed from the frame tick */
 #include "muse_home.h"
 #include "muse_swipe.h"
 #include "muse_mic_ring.h"
@@ -571,6 +572,10 @@ static uint16_t *s_image_buf;
 /* muse_ui_image_hide_after()'s deadline: esp_timer milliseconds, wrapping
  * (compared as a signed difference), 0: none. */
 static atomic_uint s_image_hide_ms;
+/* Frame ticks begun since boot (the LVGL worker only; read by device.health
+ * through muse_ui_frame_count: a count that stalls while health answers is a
+ * frozen screen). */
+static atomic_uint s_frame_ticks;
 static lv_area_t s_image_area;
 static bool s_image_dirty;
 static bool s_ready;
@@ -3016,6 +3021,11 @@ bool muse_ui_dark(void)
     return s_dark;
 }
 
+unsigned muse_ui_frame_count(void)
+{
+    return atomic_load(&s_frame_ticks);
+}
+
 /* A Live call or the gadget's own talk turn is on: no passcode lock until
  * the first screen-off after it ends. */
 static bool passcode_busy(void)
@@ -4031,6 +4041,19 @@ static void volume_watch(void)
 
 static void frame_tick_body(void)
 {
+    /* The UI worker's heartbeat, first, before anything this frame does can
+     * wedge: the worker holds the display mutex around the whole frame, so a
+     * stop anywhere below freezes the screen and every display_lock caller
+     * with it, while the other watchdog users (input, voice, Link) feed on —
+     * the Dec 15 freezes. Feeding here means a wedged frame starves this user
+     * and the task watchdog panics with muse_ui named. Legitimate stops are
+     * not fed and need not be: while the display is paused the worker runs no
+     * tick at all, and muse_lvgl_hold removes this user the moment a pause is
+     * acknowledged (the first tick after the resume re-adds it by feeding);
+     * a merely dark screen (panel asleep, worker running) keeps ticking and
+     * keeps feeding, as it should — the worker is alive. */
+    atomic_fetch_add(&s_frame_ticks, 1);
+    muse_wdt_feed(MUSE_WDT_MUSE_UI);
 #if CONFIG_MUSE_PIXEL_AVATAR
     muse_pixel_avatar_poll(); /* bounded retry; independent of cloud success */
 #endif
@@ -4604,7 +4627,15 @@ void muse_ui_image_hide(void)
     if (!s_ready) {
         return;
     }
-    muse_board->display_lock(-1);
+    /* Bounded, unlike the init path's lock: this runs on the display
+     * commands' task (a remote display.* invoke reaches it), and a worker
+     * wedged mid-frame holds the mutex for good — the hide is then skipped
+     * and logged instead of hanging the invoke; the UI watchdog reboots the
+     * worker. 2 s is far beyond a healthy frame (see muse_app_view.c). */
+    if (!muse_board->display_lock(2000)) {
+        ESP_LOGW(TAG, "image hide: display lock busy for 2000 ms: the UI is wedged");
+        return;
+    }
     image_hide_locked();
 #if CONFIG_MUSE_WATCHER_CAMERA
     if (s_camera_hint) lv_obj_add_flag(s_camera_hint, LV_OBJ_FLAG_HIDDEN);

@@ -519,7 +519,7 @@ void muse_bootguard_safe_watch(bool (*key_down)(void), void (*cue)(void))
 #if CONFIG_MUSE_GADGET_WDT
 static esp_task_wdt_user_handle_t s_users[MUSE_WDT_COUNT];
 static const char *const USER_NAMES[MUSE_WDT_COUNT] = { "ble_host", "mg_worker", "muse_input", "link_session",
-                                                        "muse_voice" };
+                                                        "muse_voice", "muse_ui" };
 #endif
 
 void muse_wdt_add(muse_wdt_user_t u)

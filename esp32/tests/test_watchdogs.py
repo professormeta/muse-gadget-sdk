@@ -208,5 +208,64 @@ class CrashRecordCoreTest(unittest.TestCase):
         self.assertEqual(nul, "1")
 
 
+MUSE = ROOT / "components" / "muse"
+
+
+def function_body(text: str, signature: str) -> str:
+    """One function definition's text, from its signature to the next '\\n}\\n'."""
+    start = text.index(signature)
+    return text[start:text.index("\n}\n", start)]
+
+
+class UiWatchdogWiringTest(unittest.TestCase):
+    """The UI worker is a watchdog user too (the Dec 15 awake freezes: the
+    LVGL worker wedged mid-frame holding the display mutex while input,
+    voice and Link fed on). The behavioural half — a landed pause unwatches
+    it, a given-up one doesn't — is compiled in test_lvgl_adapter_fix.py;
+    this pins the wiring in the sources it spans."""
+
+    def test_the_ui_user_is_named_for_its_enum_slot(self) -> None:
+        header = (COMP / "include" / "muse_wdt.h").read_text()
+        enum = header[header.index("typedef enum"):]
+        enum = enum[:enum.index("} muse_wdt_user_t;")]
+        users = [line.split("/*")[0].split("=")[0].strip().rstrip(",") for line in enum.splitlines()
+                 if line.strip().startswith("MUSE_WDT_") and "COUNT" not in line]
+        guard = (COMP / "muse_bootguard.c").read_text()
+        names = guard[guard.index("USER_NAMES"):]
+        names = [n.strip().strip('"') for n in names[names.index("{") + 1:names.index("}")].split(",")]
+        self.assertEqual(len(users), len(names))
+        self.assertEqual(names[users.index("MUSE_WDT_MUSE_UI")], "muse_ui")
+
+    def test_the_frame_tick_feeds_it_first(self) -> None:
+        ui = (MUSE / "muse_ui.c").read_text()
+        tick = function_body(ui, "static void frame_tick_body(void)\n{")
+        # the feed precedes the frame's work: a wedge anywhere below starves it
+        self.assertLess(tick.index("muse_wdt_feed(MUSE_WDT_MUSE_UI)"), tick.index("run_posted()"))
+        self.assertIn("atomic_fetch_add(&s_frame_ticks, 1)", tick)
+        self.assertIn("unsigned muse_ui_frame_count(void)", ui)
+
+    def test_a_landed_pause_unwatches_it(self) -> None:
+        hold = (MUSE / "muse_lvgl_hold.c").read_text()
+        self.assertIn("muse_wdt_remove(MUSE_WDT_MUSE_UI)", hold)
+        # only on the acknowledged pause (s_stopped), never on a given-up one
+        landed = hold[hold.index("s_stopped = pause_bounded()"):]
+        self.assertLess(landed.index("if (s_stopped)"), landed.index("muse_wdt_remove(MUSE_WDT_MUSE_UI)"))
+
+    def test_open_close_take_the_lock_bounded(self) -> None:
+        view = (MUSE / "muse_app_view.c").read_text()
+        self.assertIn("#define MUSE_APP_VIEW_LOCK_MS 2000", view)
+        for fn in ("bool muse_app_view_open(", "void muse_app_view_close(void)"):
+            body = function_body(view, fn)
+            self.assertIn("app_view_lock_bounded()", body)
+            self.assertNotIn("muse_app_view_lock()", body)   # not the unbounded take
+        # the drawing path's lock stays the unbounded one (its callers proceed
+        # on the assumption of holding it)
+        self.assertIn("muse_board->display_lock(-1)", function_body(view, "void muse_app_view_lock(void)\n{"))
+
+    def test_health_carries_the_frame_count(self) -> None:
+        health = (ROOT / "main" / "noise_control.cpp").read_text()
+        self.assertIn('"ui_frames", muse_ui_frame_count()', health)
+
+
 if __name__ == "__main__":
     unittest.main()

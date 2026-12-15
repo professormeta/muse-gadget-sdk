@@ -54,6 +54,29 @@ void muse_app_view_lock(void)
     muse_board->display_lock(-1);
 }
 
+/* How long open/close wait for the display mutex, and their bounded take of
+ * it. The LVGL worker holds the mutex around every frame (tens of ms at most
+ * on a healthy board); a worker wedged mid-frame held it for good, and an
+ * app.run invoke hung past its 60 s timeout (Dec 15 freeze #3). Two seconds
+ * is far beyond a healthy frame and short enough to fail the invoke visibly;
+ * the UI watchdog then reboots the wedged worker. Behaviour with a free lock
+ * is unchanged. Only open/close take it this way: they are the remote-invoke
+ * path (app.run / app stop), and their callers handle a refusal. The drawing
+ * path's muse_app_view_lock() above stays unbounded — its callers (the apps'
+ * own frame building, the launcher) proceed on the assumption of holding the
+ * lock and would corrupt LVGL state if they ran without it; a wedged worker
+ * is the watchdog's to clear, in seconds. */
+#define MUSE_APP_VIEW_LOCK_MS 2000
+
+static bool app_view_lock_bounded(void)
+{
+    if (!muse_board->display_lock(MUSE_APP_VIEW_LOCK_MS)) {
+        ESP_LOGE(TAG, "display lock busy for %d ms: the UI is wedged", MUSE_APP_VIEW_LOCK_MS);
+        return false;
+    }
+    return true;
+}
+
 void muse_app_view_unlock(void)
 {
     muse_board->display_unlock();
@@ -172,7 +195,9 @@ bool muse_app_view_open(const muse_app_view_cbs_t *cbs)
             return false;
         }
     }
-    muse_app_view_lock();
+    if (!app_view_lock_bounded()) {
+        return false;   /* the UI is wedged: fail the run visibly (logged in the lock) */
+    }
     remove_close();
     if (s_root) {
         lv_obj_delete(s_root);
@@ -251,7 +276,13 @@ void muse_app_view_close(void)
     if (!muse_board || !muse_board->display_lock) {
         return;
     }
-    muse_app_view_lock();
+    if (!app_view_lock_bounded()) {
+        /* The view's objects stay on screen until the UI recovers (the
+         * watchdog reboots a wedged worker); s_open is already false, so
+         * nothing routes input to the app meanwhile. */
+        ESP_LOGE(TAG, "close: the app's screen stays until the UI recovers");
+        return;
+    }
     remove_close();
     if (s_root) {
         lv_obj_delete(s_root);   /* and every object the app made */

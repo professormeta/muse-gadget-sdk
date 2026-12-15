@@ -66,12 +66,16 @@ typedef struct {
 } muse_app_view_cbs_t;
 
 /* From the app's task, without LVGL's lock: open creates the root (false
- * before the UI is up), close deletes it and everything under it. */
+ * before the UI is up, or while the UI is wedged — its lock take is bounded),
+ * close deletes it and everything under it. */
 bool muse_app_view_open(const muse_app_view_cbs_t *cbs);
 void muse_app_view_close(void);
 bool muse_app_view_is_open(void);
 
-/* LVGL's lock, for building under the root from the app's task. */
+/* LVGL's lock, for building under the root from the app's task. Unbounded:
+ * its callers proceed on the assumption of holding it. Open/close are the
+ * exception — they take the same lock bounded inside muse_app_view.c, so a
+ * wedged UI fails a remote app.run visibly instead of hanging it. */
 void muse_app_view_lock(void);
 void muse_app_view_unlock(void);
 /* The root, with the lock held; NULL while closed. */

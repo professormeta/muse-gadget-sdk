@@ -35,6 +35,12 @@ void muse_ui_page_name(char *buf, size_t n);
 /* From any task: the screen has gone dark for sleep (and not yet woken). */
 bool muse_ui_dark(void);
 
+/* From any task: frame ticks the LVGL worker has begun since boot. In
+ * device.health: a count that stalls while health still answers means the
+ * screen is frozen (the worker holds the display mutex per frame). It also
+ * stalls while the display is paused for sleep — that stop is legitimate. */
+unsigned muse_ui_frame_count(void);
+
 /* From any task: the brightness a running app asks for, 1 to 100, or 0 for
  * the person's own setting again. */
 void muse_ui_app_brightness(int pct);
