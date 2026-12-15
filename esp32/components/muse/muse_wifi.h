@@ -66,7 +66,7 @@ bool muse_wifi_connected(void);
 typedef enum {
     MUSE_WIFI_FULL,   /* the mode from before: no modem sleep, but for BLE coexistence */
     MUSE_WIFI_DOZE,   /* modem sleep between DTIM beacons: a few hundred ms extra latency */
-    MUSE_WIFI_REST,   /* asleep: DTIM modem sleep as DOZE (muse_link.c), and Link's session polls less */
+    MUSE_WIFI_REST,   /* asleep: max modem sleep (muse_link.c; DOZE is min), and Link's session polls less */
 } muse_wifi_power_t;
 void muse_wifi_power(muse_wifi_power_t level);
 /* Holds Wi-Fi out of modem sleep whatever the level (a video stream: the

@@ -129,7 +129,7 @@ static char s_noise_host[256] = NOISE_DEFAULT_HOST;
 // the VM can still reach us: give up after two unanswered keepalive pings.
 #define RX_IDLE_TIMEOUT_MS        150000
 #define POWER_SAVE_QUIET_MS       1000    // noise_ctrl_set_power_save(): quiet this long,
-#define POWER_SAVE_POLL_MS        100     // then poll this often
+#define POWER_SAVE_POLL_MS        500     // then poll this often (500 since v6 battery pass: inbound wakes select() at once, so a longer poll only lengthens light-sleep episodes; it costs Ring nothing)
 #define IDLE_QUIET_MS             50      // otherwise quiet this long,
 #define IDLE_POLL_MS              10      // then wait on the socket at most this long
 // Inbound frames the session reads per loop turn: everything waiting, up to
