@@ -440,14 +440,64 @@ static void tick_battery(void)
 }
 
 /* The battery policy's warnings (muse_battery.c), from the input
- * task: "Low battery" once at 10 %, and a word before the clean shutdown. */
+ * task: "Low battery" once at 10 %, and a word before the clean shutdown.
+ *
+ * A plain caption never expires, so the warning would outlive the
+ * battery: on Dec 16 the stick drained past 10 %, charged back to 97 %
+ * and still said "Low battery" the next morning. The home therefore
+ * remembers the caption it set (muse_state's version of it, and its
+ * text read back) and, when the policy steps back out of the warning,
+ * clears the line — but only while that exact caption is still the one
+ * showing. The caption is shared state: a voice reply or any other
+ * caption set since owns the line and is never stomped.
+ *
+ * Recovery rides the same policy steps that set the caption
+ * (muse_battery.c calls this on every level change): the policy steps
+ * WARN10 back to WARN15 on a climb past its hysteresis, and straight to
+ * OK on USB power. That USB step is also the v6 layer's re-arm
+ * (muse_power.h: charging seen, or a climb above the threshold plus
+ * five); the v6 state governs when a warning may sound again, this one
+ * only what the screen still says, so the two never disagree over a
+ * caption the policy has already stepped away from. CRITICAL is the
+ * shutdown word; it is cleared the same way if USB power steps the
+ * policy back to OK before the power-off lands. */
+static char s_low_caption[MUSE_CAPTION_MAX];       /* the low-battery caption as set, read back from muse_state */
+static char s_low_caption_now[MUSE_CAPTION_MAX];   /* scratch: the line as it stands at clear time */
+static uint32_t s_low_caption_version;             /* muse_state's version of the caption as set */
+static bool s_low_caption_ours;                    /* the line may still hold a caption this function set */
+
+static void low_caption_set(const char *text)
+{
+    muse_state_set_caption("%s", text);
+    uint32_t v = UINT32_MAX;   /* a forced read: the caption as it now stands */
+    muse_state_caption(s_low_caption, sizeof(s_low_caption), &v);
+    s_low_caption_version = v;
+    s_low_caption_ours = true;
+}
+
+static void low_caption_clear(void)
+{
+    if (!s_low_caption_ours) {
+        return;
+    }
+    s_low_caption_ours = false;
+    uint32_t v = UINT32_MAX;   /* a forced read, as muse_input.c's caption save does */
+    muse_state_caption(s_low_caption_now, sizeof(s_low_caption_now), &v);
+    if (v == s_low_caption_version && strcmp(s_low_caption_now, s_low_caption) == 0) {
+        muse_state_set_caption("%s", "");
+    }
+}
+
 void muse_ui_notify_low_battery(int pct, muse_battery_level_t level)
 {
     (void)pct;
     if (level == MUSE_BATTERY_LEVEL_WARN10) {
-        muse_state_set_caption("Low battery");
+        low_caption_set("Low battery");
     } else if (level == MUSE_BATTERY_LEVEL_CRITICAL) {
-        muse_state_set_caption("Battery empty, turning off");
+        low_caption_set("Battery empty, turning off");
+    } else {
+        /* WARN15 or OK: the battery stepped back out of the warning. */
+        low_caption_clear();
     }
 }
 
